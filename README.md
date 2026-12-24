@@ -6,6 +6,25 @@ También calcula qué lee, qué escribe y a qué otras rutas afecta cada una: su
 
 Es la versión 0.1: el lenguaje todavía cambia.
 
+## Filosofía
+
+- **Se declara qué, no cómo.** El programa dice qué datos hay y qué hace cada ruta; el SQL, las sesiones y las transacciones los pone el compilador.
+- **Los permisos están a la vista.** Cada ruta dice quién puede usarla: `public`, `by User` o `by note.author`.
+- **Los errores salen antes de arrancar.** Lo que el compilador puede comprobar no espera a que falle una petición.
+- **Se sabe qué toca cada cambio.** La huella sale del mismo paso que genera el código, así que no se queda anticuada.
+- **La base no cambia sola.** Si cambian los datos declarados, primero ves el plan y luego lo aplicas.
+
+## Cuándo usarlo
+
+Encaja en API JSON con cuentas, permisos y datos relacionados: tareas, blogs, tiendas pequeñas o el servidor de una app móvil.
+
+No encaja si necesitas:
+
+- Páginas web: Imprint solo genera la API.
+- Decimales o paquetes de otros: todavía no los hay.
+- Una base que no sea PostgreSQL.
+- Un lenguaje estable: en la 0.1 puede cambiar la sintaxis.
+
 ## Qué necesitas
 
 - [Rust](https://rustup.rs) 1.94 o más nuevo (`cargo --version`).
