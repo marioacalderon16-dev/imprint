@@ -17,7 +17,7 @@ const KEPT: usize = 2000;
 
 /// What the window asks for. Compiling and calling take time, and drawing cannot wait.
 enum Job {
-    Call { method: String, path: String, args: Vec<String> },
+    Call { form: (String, String), path: String, args: Vec<String> },
     Become(String),
     Migrate(Vec<String>),
     /// What the database has, and the records of a table on a page.
@@ -86,6 +86,8 @@ struct View {
     me: String,
     /// The route it answers, its status and its body.
     answer: Option<(String, String, String)>,
+    /// The method and path of the form that was just accepted, to empty it.
+    sent: Option<(String, String)>,
     data: Option<Data>,
     log: Vec<String>,
     busy: bool,
@@ -151,7 +153,7 @@ fn field(ui: &mut egui::Ui, i: &Input, text: &mut String) {
         base => {
             let edit = match base {
                 Base::Text(_, max) if *max > 200 => egui::TextEdit::multiline(text).desired_rows(3),
-                _ => egui::TextEdit::singleline(text).password(matches!(base, Base::Secret(..))),
+                _ => egui::TextEdit::singleline(text),
             };
             ui.add(edit.hint_text(hint(i)).desired_width(f32::INFINITY));
             return;
@@ -379,7 +381,7 @@ impl Window {
         let enter = ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Enter));
         let send = ui.add_enabled(ready, egui::Button::new("Send")).on_hover_text("or Cmd/Ctrl + Enter");
         if send.clicked() || ready && enter {
-            self.ask(view, Job::Call { method: c.method.clone(), path, args });
+            self.ask(view, Job::Call { form: self.chosen.clone(), path, args });
         }
     }
 }
@@ -388,6 +390,9 @@ impl eframe::App for Window {
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
         let shared = self.view.clone();
         let view = &mut *shared.lock().unwrap();
+        if let Some((method, path)) = view.sent.take() {
+            self.written.retain(|(m, p, _), _| *m != method || *p != path);
+        }
         egui::Panel::top("top").show(ui, |ui| {
             ui.add_space(4.0);
             self.top(ui, view);
@@ -443,14 +448,20 @@ impl eframe::App for Window {
 fn work(console: &Shared, view: &Mutex<View>, voice: &Voice, job: Job) {
     let mut c = console.lock().unwrap();
     let mut answer = None;
+    let mut sent = None;
     // What was seen, unless this changes it.
     let mut data = None;
     let done = match job {
-        Job::Call { method, path, args } => {
+        Job::Call { form, path, args } => {
+            let method = &form.0;
             let route = format!("{} {path}", method.to_uppercase());
-            match c.call(&method, &path, &args) {
+            match c.call(method, &path, &args) {
                 Ok((status, body)) => {
                     voice.say(format!("{route}  {status}"));
+                    // A get keeps its filters, and a refusal what there is to correct.
+                    if status.starts_with('2') && method != "get" {
+                        sent = Some(form);
+                    }
                     answer = Some((route, status, spread(&body)));
                     Ok(())
                 }
@@ -493,6 +504,7 @@ fn work(console: &Shared, view: &Mutex<View>, voice: &Voice, job: Job) {
     let mut view = view.lock().unwrap();
     view.see(&c);
     view.answer = answer.or(view.answer.take());
+    view.sent = sent.or(view.sent.take());
     if let Some(d) = data {
         view.data = d;
     }
