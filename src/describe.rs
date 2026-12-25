@@ -14,6 +14,17 @@ pub struct Input {
     pub default: Option<Expr>,
 }
 
+/// What is needed to call a route.
+pub struct Call {
+    /// In lower case.
+    pub method: String,
+    pub path: String,
+    pub who: String,
+    pub inputs: Vec<Input>,
+    /// Answers a session.
+    pub token: bool,
+}
+
 /// A route, and its footprint followed by those of the answers it waits for.
 pub struct Described<'a> {
     pub route: &'a Route,
@@ -24,7 +35,7 @@ pub struct Described<'a> {
     pub foots: &'a [Footprint],
 }
 
-fn text(s: &str) -> String {
+pub fn text(s: &str) -> String {
     let mut out = String::from("\"");
     for c in s.chars() {
         match c {

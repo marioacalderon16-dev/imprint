@@ -1,7 +1,7 @@
 //! Checks a program, works out the footprint of each route and emits Rust.
 //! The three happen in one pass: whatever the emitted code does is recorded
 //! at the moment it is emitted, so the footprint cannot drift from the code.
-use crate::describe::{self, Described};
+use crate::describe::{self, Call, Described};
 use crate::parser::*;
 use crate::{Diag, Pos, Res};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -122,6 +122,7 @@ pub struct Output {
     pub rust: String,
     /// The program as JSON, for other tools.
     pub json: String,
+    pub calls: Vec<Call>,
     pub footprints: Vec<Footprint>,
     /// What works, but may make requests wait for each other.
     pub warnings: Vec<Diag>,
@@ -3123,5 +3124,8 @@ pub fn compile(prog: &Program) -> Res<Output> {
         .collect();
     // Every type was already found once without a mistake.
     let json = describe::describe(prog, &|f| prog.resolve(f.pos, &f.base).unwrap_or(f.base.clone()), &routes);
-    Ok(Output { routes: prog.routes.len(), rust, json, footprints, warnings })
+    let calls = (routes.into_iter())
+        .map(|d| Call { method: d.route.method.clone(), path: d.route.path.clone(), who: d.foots[0].who.clone(), inputs: d.inputs, token: matches!(&d.route.ret, Ret::One(a) if a == "Token") })
+        .collect();
+    Ok(Output { routes: prog.routes.len(), rust, json, calls, footprints, warnings })
 }

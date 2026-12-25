@@ -6,3 +6,11 @@ license = "MIT"
 
 [workspace]
 members = ["runtime"]
+
+[dependencies]
+eframe = { version = "0.38.1", default-features = false, features = ["accesskit", "glow", "default_fonts", "wayland", "x11"], optional = true }
+rustyline = { version = "19.0.0", default-features = false }
+
+[features]
+# The window of `imprint window`. Apart, because the compiler does not need it.
+window = ["dep:eframe"]

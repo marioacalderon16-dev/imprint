@@ -229,6 +229,38 @@ POST /notes  (by User)
 
 `affects` dice qué rutas de lectura pueden cambiar su respuesta después de esta.
 
+### 7. Hazlo todo desde la consola
+
+```bash
+imprint console app.imp
+```
+
+Arranca el servidor y lo reinicia cada vez que guardas `app.imp`. Si hay un error, lo muestra y deja en marcha la versión anterior. Si cambian los datos, muestra el plan de migración. Las rutas se llaman sin `curl`, y `login` inicia la sesión:
+
+```
+public> post /login name=ana password="correct horse"
+200 OK
+{
+  "token": "fe2d8cd4..."
+}
+signed in as ana
+ana> post /notes text="second"
+```
+
+`help` muestra lo demás y `quit` para el servidor y sale.
+
+Lo mismo en una ventana, con un formulario para cada ruta:
+
+```bash
+imprint window app.imp
+```
+
+La ventana se instala aparte, porque tarda más en compilar:
+
+```bash
+cargo install --locked --features window --path ~/imprint
+```
+
 ## Comandos
 
 | Comando | Qué hace |
@@ -237,6 +269,8 @@ POST /notes  (by User)
 | `imprint trace app.imp` | muestra la huella de cada ruta |
 | `imprint describe app.imp --json` | escribe el programa y su huella en JSON, para otras herramientas |
 | `imprint run app.imp` | compila y arranca el servidor |
+| `imprint console app.imp` | lo arranca, lo reinicia al guardar cambios y permite llamar a sus rutas |
+| `imprint window app.imp` | lo mismo que `console`, en una ventana |
 | `imprint build app.imp` | compila el servidor optimizado, listo para desplegar, y dice dónde está |
 | `imprint migrate app.imp` | muestra cómo cambiaría la base; con `--apply`, la cambia |
 

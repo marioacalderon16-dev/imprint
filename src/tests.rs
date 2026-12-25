@@ -1247,3 +1247,50 @@ fn working_with_secrets_waits_for_a_turn() {
         assert_eq!(rust.contains("turn().await?;\n    let mut tries"), waits, "{route}");
     }
 }
+
+#[test]
+fn the_console_calls_routes() {
+    use crate::console::{Arg, find, request, shown, spread, words};
+    let calls = build(&format!(
+        "{BASE}\npost /login(name, password) public -> Token\n  login User(name, password)\n\
+         get /posts/{{post}}(title?: Post.title) public -> Post\n  post\n\
+         get /posts/last(n: Int, title: Post.title) public -> Post\n  one Post where .title == title, newest first else missing\n\
+         post /posts(title, public_, n: Int, who: User) by User -> Post\n  add Post(author: me, title, public_)\n\
+         delete /posts/{{post}}(title: Post.title) by post.author\n  remove post\n"
+    ))
+    .unwrap_or_else(|d| panic!("{}", d.msg))
+    .calls;
+    assert_eq!(calls.iter().filter(|c| c.token).count(), 1);
+    assert_eq!(shown(&calls[1]), "get    /posts/{post}(title?)  public");
+
+    // As the server does: first what is fixed.
+    assert_eq!(find(&calls, "get", "/posts/last?n=1").unwrap().path, "/posts/last");
+    assert_eq!(find(&calls, "get", "/posts/7").unwrap().path, "/posts/{post}");
+    assert!(find(&calls, "get", "/posts/").is_none() && find(&calls, "put", "/posts/7").is_none());
+
+    let sent = |method: &str, path: &str, line: &str| {
+        let route = find(&calls, method, path).unwrap();
+        let args: Vec<_> = words(line).unwrap().iter().map(|a| Arg::read(a, route).unwrap()).collect();
+        request(route, path, &args, Some("abc"))
+    };
+    let post = sent("post", "/posts", r#"title="12 \"a\"" public_=true n=5 who=x other:=[1]"#);
+    assert!(post.starts_with("POST /posts HTTP/1.0\r\n") && post.contains("\r\nAuthorization: Bearer abc\r\n"), "{post}");
+    assert!(post.ends_with("\r\n\r\n{\"title\":\"12 \\\"a\\\"\",\"public_\":true,\"n\":5,\"who\":\"x\",\"other\":[1]}"), "{post}");
+    assert!(sent("get", "/posts/last?n=1", "title='a b&ñ'").starts_with("GET /posts/last?n=1&title=a%20b%26%C3%B1 HTTP/1.0\r\n"));
+    // A delete has no body either, and nothing in the path can add a header.
+    assert!(sent("delete", "/posts/1\r\nX: y", "title=a").starts_with("DELETE /posts/1%0D%0AX:%20y?title=a HTTP/1.0\r\n"));
+
+    assert_eq!(words("a  b=\"\" c'd e'").unwrap(), ["a", "b=", "cd e"]);
+    assert!(words("text=don't").is_err());
+    assert!(Arg::read("title", &calls[1]).is_err());
+
+    assert_eq!(spread(r#"[{"a":"x,\"}\\","b":[1,2]},{"a":null}]"#), "[\n  {\"a\": \"x,\\\"}\\\\\", \"b\": [1, 2]},\n  {\"a\": null}\n]");
+    assert_eq!(spread("[]"), "[]");
+}
+
+#[test]
+fn a_plan_says_what_it_would_lose() {
+    let plan = "  ok   add Note.pinned\n  no   remove Note.text (3 would be lost): say so with --drop Note.text\n  no   remove Old (1 would be lost): say so with --drop Old\n\nnothing was changed: 2 problems in the way";
+    assert_eq!(crate::console::drops(plan), ["Note.text", "Old"]);
+    assert!(crate::console::drops("nothing was changed yet: --apply does it").is_empty());
+}

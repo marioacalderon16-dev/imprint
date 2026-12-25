@@ -684,9 +684,13 @@ El cuerpo es `{"error": codigo, "message": texto}`. En los errores de validació
 | `imprint describe <archivo> --json` | Escribe el programa y su huella en JSON, para otras herramientas |
 | `imprint build <archivo>` | Genera el servidor en `.imprint/`, lo compila optimizado y dice dónde queda |
 | `imprint run <archivo>` | Lo compila sin optimizar, que es más rápido, y lo arranca |
+| `imprint console <archivo>` | Como `run`, pero vuelve a arrancarlo cuando cambian sus archivos y permite llamar a sus rutas |
+| `imprint window <archivo>` | Lo mismo que `console` en una ventana, si se instaló con `--features window` |
 | `imprint migrate <archivo>` | Muestra cómo cambiaría la base, o la cambia (sección 15) |
 
 Con varios archivos se da el principal, el que usa a los demás: de él toma su nombre el servidor.
+
+En `console`, un parámetro se escribe `nombre=valor` y se envía según su tipo; con `nombre:=valor`, el valor es JSON y va tal cual. Una ruta `-> Token` inicia sesión, y `as` cambia de una sesión a otra. La base solo cambia al escribir `migrate --apply`. `help` muestra todas las órdenes.
 
 El JSON de `describe` tiene:
 

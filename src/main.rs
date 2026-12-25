@@ -1,9 +1,12 @@
 mod compile;
+mod console;
 mod describe;
 mod lexer;
 mod parser;
 #[cfg(test)]
 mod tests;
+#[cfg(feature = "window")]
+mod window;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
@@ -84,6 +87,8 @@ imprint describe <file.imp> --json
                            the whole program and its footprint, for other tools
 imprint build <file.imp>   compile to an optimized server, ready to deploy
 imprint run <file.imp>     compile and start it (needs DATABASE_URL)
+imprint console <file.imp> run it while you write it, and call its routes (needs DATABASE_URL)
+imprint window <file.imp>  the same as console, in a window of its own
 imprint migrate <file.imp> [--apply] [--drop Data.field]
                            show how its database would change, or change it";
 
@@ -134,6 +139,20 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    #[cfg(feature = "window")]
+    let window = window::run;
+    #[cfg(not(feature = "window"))]
+    let window = |_: &Path| Err(format!("this imprint was installed without its window; to have it:\n\n  cargo install --locked --features window --path {}", env!("CARGO_MANIFEST_DIR")));
+    if let "console" | "window" = command.as_str() {
+        let file = Path::new(file);
+        return match if command == "console" { console::run(file) } else { window(file) } {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("{e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let src = match std::fs::read_to_string(file) {
         Ok(s) => s,
         Err(e) => {
