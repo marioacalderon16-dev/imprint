@@ -172,7 +172,7 @@ fn unique_name(table: &str, cols: &[String]) -> String {
     format!("\"unique:{table}:{}\"", cols.join(","))
 }
 
-fn quoted(cols: &[String]) -> String {
+pub(crate) fn quoted(cols: &[String]) -> String {
     cols.iter().map(|c| format!("\"{c}\"")).collect::<Vec<_>>().join(", ")
 }
 
@@ -534,10 +534,10 @@ impl Plan {
 const PATIENCE: Duration = Duration::from_secs(10);
 /// How servers introduce themselves to the database.
 pub(crate) const SERVER: &str = "imprint server";
-const LOCK: &str = "SELECT pg_advisory_xact_lock(727274)";
+pub(crate) const LOCK: &str = "SELECT pg_advisory_xact_lock(727274)";
 
 /// What the database was made for. None: it is new.
-async fn stored(c: &mut PgConnection, tables: &[Table]) -> Result<Option<Vec<Table>>, Fail> {
+pub(crate) async fn stored(c: &mut PgConnection, tables: &[Table]) -> Result<Option<Vec<Table>>, Fail> {
     let known: Option<String> = sqlx::query_scalar("SELECT definition FROM imprint_schema").fetch_optional(c).await?;
     let Some(known) = known else { return Ok(None) };
     match serde_json::from_str(&known) {

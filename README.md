@@ -255,6 +255,8 @@ Lo mismo en una ventana, con un formulario para cada ruta:
 imprint window app.imp
 ```
 
+"Check" busca errores. "Database" muestra las tablas y sus registros, sin poder cambiarlos y sin enseñar los `Secret`. También permite vaciar la base o eliminarla entera, y para eso pide escribir su nombre.
+
 La ventana se instala aparte, porque tarda más en compilar:
 
 ```bash

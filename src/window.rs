@@ -20,7 +20,60 @@ enum Job {
     Call { method: String, path: String, args: Vec<String> },
     Become(String),
     Migrate(Vec<String>),
+    /// What the database has, and the records of a table on a page.
+    Look(Option<(String, usize)>),
+    /// Empties the database of this name, or deletes it.
+    Clear { name: String, delete: bool },
+    Check,
     Restart,
+}
+
+/// What the database has.
+struct Data {
+    name: String,
+    host: String,
+    tables: Vec<Table>,
+    shown: Option<Records>,
+}
+
+struct Table {
+    name: String,
+    count: usize,
+    /// `program`, `imprint` or `other`.
+    whose: String,
+}
+
+struct Records {
+    table: String,
+    page: usize,
+    columns: Vec<String>,
+    rows: Vec<Vec<Option<String>>>,
+}
+
+/// As many as the server gives.
+const PAGE: usize = 50;
+
+impl Data {
+    fn read(c: &console::Console, chosen: Option<(String, usize)>) -> Result<Self, String> {
+        let text = |v: Option<Option<String>>| v.flatten().unwrap_or_default();
+        let mut lines = c.data(&[])?.into_iter();
+        let mut first = lines.next().unwrap_or_default().into_iter();
+        let (name, host) = (text(first.next()), text(first.next()));
+        let tables: Vec<_> = lines
+            .map(|l| {
+                let mut l = l.into_iter();
+                Table { name: text(l.next()), count: text(l.next()).parse().unwrap_or(0), whose: text(l.next()) }
+            })
+            .collect();
+        let mut shown = None;
+        // It may have gone since it was chosen.
+        if let Some((table, page)) = chosen.filter(|(t, _)| tables.iter().any(|x| x.name == *t && x.whose == "program")) {
+            let mut lines = c.data(&["show", &table, &page.to_string()])?.into_iter();
+            let columns = lines.next().unwrap_or_default().into_iter().flatten().collect();
+            shown = Some(Records { table, page, columns, rows: lines.collect() });
+        }
+        Ok(Data { name, host, tables, shown })
+    }
 }
 
 /// What the window draws.
@@ -33,6 +86,7 @@ struct View {
     me: String,
     /// The route it answers, its status and its body.
     answer: Option<(String, String, String)>,
+    data: Option<Data>,
     log: Vec<String>,
     busy: bool,
 }
@@ -58,6 +112,10 @@ struct Window {
     written: HashMap<(String, String, String), String>,
     /// What the plan would lose, and whether that is accepted.
     lost: BTreeMap<String, bool>,
+    /// Whether the database is on screen, instead of a route.
+    looking: bool,
+    /// The name of the database, written to empty it or delete it.
+    named: String,
 }
 
 fn method_color(method: &str) -> Color32 {
@@ -128,6 +186,17 @@ impl Window {
                 if ui.add_enabled(!view.busy, egui::Button::new("Restart")).clicked() {
                     self.ask(view, Job::Restart);
                 }
+                if ui.add_enabled(!view.busy, egui::Button::new("Check")).on_hover_text("look for mistakes").clicked() {
+                    self.ask(view, Job::Check);
+                }
+                if ui.add_enabled(!view.busy, egui::Button::selectable(self.looking, "Database")).on_hover_text("what the database has").clicked() {
+                    self.looking = !self.looking;
+                    self.named.clear();
+                    if self.looking {
+                        let chosen = view.data.as_ref().and_then(|d| d.shown.as_ref()).map(|s| (s.table.clone(), s.page));
+                        self.ask(view, Job::Look(chosen));
+                    }
+                }
                 let mut me = view.me.clone();
                 egui::ComboBox::from_id_salt("me").selected_text(&me).show_ui(ui, |ui| {
                     for s in view.sessions.iter().map(String::as_str).chain(["public"]) {
@@ -163,14 +232,116 @@ impl Window {
             let this = (c.method.clone(), c.path.clone());
             let mut text = egui::text::LayoutJob::default();
             let font = egui::TextStyle::Monospace.resolve(ui.style());
-            let on = self.chosen == this;
+            let on = !self.looking && self.chosen == this;
             let ink = if on { ui.visuals().selection.stroke.color } else { ui.visuals().text_color() };
             let color = if on { ink } else { method_color(&c.method) };
             text.append(&format!("{:<7}", c.method.to_uppercase()), 0.0, egui::TextFormat::simple(font.clone(), color));
             text.append(&c.path, 0.0, egui::TextFormat::simple(font, ink));
             if ui.selectable_label(on, text).on_hover_text(&c.who).clicked() {
                 self.chosen = this;
+                self.looking = false;
             }
+        }
+    }
+
+    fn data(&mut self, ui: &mut egui::Ui, view: &mut View) {
+        let Some(data) = view.data.take() else {
+            ui.weak(if view.busy { "Looking at the database" } else { "The database could not be looked at. The reason is below." });
+            return;
+        };
+        let free = !view.busy;
+        let mut job = None;
+        let chosen = data.shown.as_ref().map(|s| (s.table.clone(), s.page));
+        ui.horizontal(|ui| {
+            ui.strong(&data.name);
+            ui.weak(format!("on {}", data.host));
+            if ui.add_enabled(free, egui::Button::new("Refresh")).clicked() {
+                job = Some(Job::Look(chosen.clone()));
+            }
+        });
+        ui.add_space(6.0);
+        if data.tables.is_empty() {
+            ui.weak("It has no tables.");
+        }
+        egui::Grid::new("tables").num_columns(3).spacing([16.0, 4.0]).show(ui, |ui| {
+            for t in &data.tables {
+                if t.whose == "program" {
+                    let on = chosen.as_ref().is_some_and(|(c, _)| *c == t.name);
+                    if ui.add_enabled(free, egui::Button::selectable(on, &t.name)).clicked() {
+                        job = Some(Job::Look(Some((t.name.clone(), 1))));
+                    }
+                } else {
+                    ui.weak(&t.name);
+                }
+                ui.label(format!("{} {}", t.count, if t.count == 1 { "record" } else { "records" }));
+                ui.weak(match t.whose.as_str() {
+                    "program" => "",
+                    "imprint" => "used by Imprint",
+                    _ => "not of this program",
+                });
+                ui.end_row();
+            }
+        });
+        if let Some(s) = &data.shown {
+            ui.separator();
+            let count = data.tables.iter().find(|t| t.name == s.table).map_or(0, |t| t.count);
+            let pages = count.div_ceil(PAGE).max(1);
+            ui.horizontal(|ui| {
+                ui.strong(&s.table);
+                ui.weak("newest first");
+                for (text, page, there) in [("Previous", s.page.saturating_sub(1), s.page > 1), ("Next", s.page + 1, s.page < pages)] {
+                    if ui.add_enabled(free && there, egui::Button::new(text)).clicked() {
+                        job = Some(Job::Look(Some((s.table.clone(), page))));
+                    }
+                }
+                ui.weak(format!("page {} of {pages}", s.page));
+            });
+            egui::ScrollArea::horizontal().id_salt("records").show(ui, |ui| {
+                egui::Grid::new(("records", &s.table)).striped(true).spacing([16.0, 4.0]).show(ui, |ui| {
+                    for c in &s.columns {
+                        ui.strong(c);
+                    }
+                    ui.end_row();
+                    for r in &s.rows {
+                        for v in r {
+                            match v {
+                                Some(v) => {
+                                    // One line for each record; the rest is seen by pointing at it.
+                                    let line: String = v.chars().take(60).map(|c| if c.is_control() { ' ' } else { c }).collect();
+                                    let cut = line != *v;
+                                    let label = ui.add(egui::Label::new(RichText::new(if cut { line + "…" } else { line }).monospace()).extend());
+                                    if cut {
+                                        label.on_hover_text(v);
+                                    }
+                                }
+                                None => drop(ui.weak("none")),
+                            }
+                        }
+                        ui.end_row();
+                    }
+                });
+            });
+        }
+        ui.separator();
+        ui.label(format!("To empty or delete this database, write its name: {}", data.name));
+        ui.horizontal(|ui| {
+            ui.add(egui::TextEdit::singleline(&mut self.named).hint_text("name of the database").desired_width(200.0));
+            let sure = free && self.named == data.name;
+            for (text, delete, what) in [
+                ("Empty", false, "removes every record of this program, its sessions and its waiting calls; the tables stay"),
+                ("Delete", true, "removes the whole database, with all the tables above"),
+            ] {
+                let button = egui::Button::new(RichText::new(text).color(BAD));
+                if ui.add_enabled(sure, button).on_hover_text(what).on_disabled_hover_text(what).clicked() {
+                    job = Some(Job::Clear { name: data.name.clone(), delete });
+                }
+            }
+        });
+        ui.weak("It cannot be undone.");
+        view.data = Some(data);
+        if let Some(job) = job {
+            self.named.clear();
+            self.ask(view, job);
         }
     }
 
@@ -240,8 +411,15 @@ impl eframe::App for Window {
                 } else {
                     self.lost.clear();
                 }
+                if self.looking {
+                    return self.data(ui, view);
+                }
                 match calls.iter().find(|c| (&c.method, &c.path) == (&self.chosen.0, &self.chosen.1)) {
                     Some(c) => self.form(ui, view, c),
+                    None if program.is_some() && calls.is_empty() => {
+                        ui.strong("This program has no routes yet");
+                        ui.label(format!("Write them in {} with your editor. When you save it, they appear here.", self.title));
+                    }
                     None => drop(ui.weak("Choose a route to call it.")),
                 }
                 if let Some((route, status, body)) = &view.answer {
@@ -265,6 +443,8 @@ impl eframe::App for Window {
 fn work(console: &Shared, view: &Mutex<View>, voice: &Voice, job: Job) {
     let mut c = console.lock().unwrap();
     let mut answer = None;
+    // What was seen, unless this changes it.
+    let mut data = None;
     let done = match job {
         Job::Call { method, path, args } => {
             let route = format!("{} {path}", method.to_uppercase());
@@ -282,6 +462,26 @@ fn work(console: &Shared, view: &Mutex<View>, voice: &Voice, job: Job) {
             c.migrate(&args);
             Ok(())
         }
+        Job::Look(chosen) => match Data::read(&c, chosen) {
+            Ok(d) => {
+                data = Some(Some(d));
+                Ok(())
+            }
+            Err(e) => {
+                data = Some(None);
+                Err(e)
+            }
+        },
+        Job::Clear { name, delete } => {
+            c.clear(&name, delete);
+            // Once deleted there is nothing to look at.
+            data = Some(Data::read(&c, None).ok());
+            Ok(())
+        }
+        Job::Check => {
+            c.check();
+            Ok(())
+        }
         Job::Restart => {
             c.restart();
             Ok(())
@@ -293,6 +493,9 @@ fn work(console: &Shared, view: &Mutex<View>, voice: &Voice, job: Job) {
     let mut view = view.lock().unwrap();
     view.see(&c);
     view.answer = answer.or(view.answer.take());
+    if let Some(d) = data {
+        view.data = d;
+    }
     view.busy = false;
 }
 
@@ -321,7 +524,7 @@ pub fn run(file: &Path) -> Result<(), String> {
     let (console, look) = console::open(file, voice.clone())?;
     let (jobs, asked) = channel();
     let title = file.file_name().unwrap_or_default().to_string_lossy().into_owned();
-    let window = Window { title: title.clone(), console: console.clone(), view: view.clone(), jobs, chosen: Default::default(), written: HashMap::new(), lost: BTreeMap::new() };
+    let window = Window { title: title.clone(), console: console.clone(), view: view.clone(), jobs, chosen: Default::default(), written: HashMap::new(), lost: BTreeMap::new(), looking: false, named: String::new() };
     thread::spawn(move || {
         let (seen, again) = (view.clone(), redraw.clone());
         console::watch(console.clone(), look, move |c| {

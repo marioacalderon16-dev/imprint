@@ -140,6 +140,10 @@ impl Console {
         }
     }
 
+    pub fn check(&mut self) {
+        self.update(Look::at(&self.file));
+    }
+
     pub fn restart(&mut self) {
         let Some(program) = &self.program else {
             return self.voice.say("the program has mistakes: there is nothing to start");
@@ -232,6 +236,36 @@ impl Console {
         }
     }
 
+    /// What the server says of its database, a list of values for each line.
+    #[cfg_attr(not(feature = "window"), allow(dead_code))]
+    pub fn data(&self, args: &[&str]) -> Result<Vec<Vec<Option<String>>>, String> {
+        let path = self.server.as_ref().ok_or("there is no server to look at the database with: the program has mistakes or did not compile")?;
+        let done = Command::new(path).arg("data").args(args).stdin(Stdio::null()).output().map_err(|e| e.to_string())?;
+        if !done.status.success() {
+            return Err(String::from_utf8_lossy(&done.stderr).trim_end().into());
+        }
+        Ok(String::from_utf8_lossy(&done.stdout).lines().map(|l| l.split('\t').map(value).collect()).collect())
+    }
+
+    /// Empties the database or deletes it. `name` is the one that was on the screen.
+    #[cfg_attr(not(feature = "window"), allow(dead_code))]
+    pub fn clear(&mut self, name: &str, delete: bool) {
+        self.stop();
+        let done = self.data(&[if delete { "delete" } else { "empty" }, name]);
+        match &done {
+            Ok(_) => {
+                self.sessions.clear();
+                self.me = None;
+                self.plan = None;
+                self.voice.say(if delete { format!("{name} was deleted; to have it again, create it with `createdb {name}` and restart") } else { format!("{name} was emptied") });
+            }
+            Err(e) => self.voice.say(e.as_str()),
+        }
+        if done.is_err() || !delete {
+            self.start();
+        }
+    }
+
     /// The status and the body of the answer.
     pub fn call(&mut self, method: &str, path: &str, args: &[String]) -> Result<(String, String), String> {
         let Some((_, address)) = &self.running else {
@@ -288,7 +322,7 @@ impl Console {
             ("migrate", _) => self.migrate(rest),
             ("routes", []) => self.voice.say(self.program.iter().flat_map(|p| &p.calls).map(shown).collect::<Vec<_>>().join("\n")),
             ("trace", []) => self.voice.say(self.program.iter().flat_map(|p| &p.footprints).map(|f| f.to_string()).collect::<Vec<_>>().join("\n").trim_end()),
-            ("check", []) => self.update(Look::at(&self.file)),
+            ("check", []) => self.check(),
             ("restart", []) => self.restart(),
             ("help", _) => self.voice.say(HELP),
             ("quit" | "exit", []) => return Ok(false),
@@ -438,6 +472,27 @@ pub fn spread(json: &str) -> String {
         }
     }
     out
+}
+
+/// As the server writes it in `data`.
+#[cfg_attr(not(feature = "window"), allow(dead_code))]
+fn value(text: &str) -> Option<String> {
+    if text == "\\N" {
+        return None;
+    }
+    let (mut out, mut chars) = (String::new(), text.chars());
+    while let Some(c) = chars.next() {
+        out.push(match c {
+            '\\' => match chars.next() {
+                Some('t') => '\t',
+                Some('n') => '\n',
+                Some('r') => '\r',
+                other => other.unwrap_or('\\'),
+            },
+            c => c,
+        });
+    }
+    Some(out)
 }
 
 /// What a plan asks to be said with `--drop`, because it would be lost.

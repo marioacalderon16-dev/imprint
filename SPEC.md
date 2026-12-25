@@ -692,6 +692,8 @@ Con varios archivos se da el principal, el que usa a los demás: de él toma su 
 
 En `console`, un parámetro se escribe `nombre=valor` y se envía según su tipo; con `nombre:=valor`, el valor es JSON y va tal cual. Una ruta `-> Token` inicia sesión, y `as` cambia de una sesión a otra. La base solo cambia al escribir `migrate --apply`. `help` muestra todas las órdenes.
 
+`window` muestra además lo que tiene la base, sin cambiarlo. Un `Secret` sale como `(secret)`. Vaciarla quita los registros del programa, sus sesiones y sus llamadas pendientes, y deja las tablas; eliminarla la quita entera, también lo que no sea del programa. Las dos piden escribir el nombre de la base y no se pueden deshacer.
+
 El JSON de `describe` tiene:
 
 | Clave | Contenido |

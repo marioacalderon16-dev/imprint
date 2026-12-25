@@ -1,4 +1,5 @@
 //! Runtime shared by every server the Imprint compiler generates.
+mod data;
 pub mod schema;
 
 pub use {axum, chrono, serde_json, sqlx, tokio};
@@ -828,7 +829,7 @@ fn exposed(db: &PgConnectOptions) -> bool {
     !here && matches!(db.get_ssl_mode(), PgSslMode::Disable | PgSslMode::Allow | PgSslMode::Prefer)
 }
 
-/// Runs the program: serves it, or moves its database when asked to `migrate`.
+/// Runs the program: serves it, moves its database when asked to `migrate`, or shows what it has with `data`.
 pub async fn serve(tables: Vec<schema::Table>, services: &[&str], program: Later, routes: impl FnOnce(PgPool) -> axum::Router) -> std::result::Result<(), Fail> {
     let db = std::env::var("DATABASE_URL").map_err(|_| "DATABASE_URL is not set")?;
     // Always connected under its name, so that a migration knows it is here.
@@ -845,7 +846,9 @@ pub async fn serve(tables: Vec<schema::Table>, services: &[&str], program: Later
             }
             return Ok(());
         }
-        Some((a, _)) => return Err(format!("unknown command {a}; there is: migrate").into()),
+        // Not under the name of a server, because it is not one.
+        Some((a, rest)) if a == "data" => return data::data(&db.parse()?, &tables, rest).await,
+        Some((a, _)) => return Err(format!("unknown command {a}; there is: migrate, data").into()),
     }
     let port: u16 = std::env::var("PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(8080);
     let host = std::env::var("HOST").unwrap_or_else(|_| "127.0.0.1".into());
