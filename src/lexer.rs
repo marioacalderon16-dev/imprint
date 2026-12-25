@@ -35,7 +35,7 @@ const SYMS: [&str; 24] = ["->", "==", "!=", "<=", ">=", "..", "(", ")", "[", "]"
 
 /// After a value, `-` subtracts; elsewhere it makes a number negative.
 fn after_value(out: &[(Tok, Pos)]) -> bool {
-    matches!(out.last(), Some((Tok::Word(_) | Tok::Int(_) | Tok::Sym(")"), _)))
+    matches!(out.last(), Some((Tok::Word(_) | Tok::Int(_) | Tok::Str(_) | Tok::Sym(")"), _)))
 }
 
 /// `file` is which one of the program's files this is.

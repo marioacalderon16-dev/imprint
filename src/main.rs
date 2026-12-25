@@ -1,4 +1,5 @@
 mod compile;
+mod describe;
 mod lexer;
 mod parser;
 #[cfg(test)]
@@ -79,6 +80,8 @@ pub fn explain(d: &Diag, files: &[File]) -> String {
 
 const USAGE: &str = "imprint check <file.imp>   look for mistakes
 imprint trace <file.imp>   show what each route reads, writes, calls and affects
+imprint describe <file.imp> --json
+                           the whole program and its footprint, for other tools
 imprint build <file.imp>   compile to an optimized server, ready to deploy
 imprint run <file.imp>     compile and start it (needs DATABASE_URL)
 imprint migrate <file.imp> [--apply] [--drop Data.field]
@@ -125,7 +128,7 @@ fn server(file: &Path, rust: &str, optimized: bool) -> Result<PathBuf, String> {
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let (command, file, rest) = match args.as_slice() {
-        [c, f, rest @ ..] if rest.is_empty() || c == "migrate" => (c, f, rest),
+        [c, f, rest @ ..] if c == "migrate" || if c == "describe" { rest == ["--json"] } else { rest.is_empty() } => (c, f, rest),
         _ => {
             eprintln!("{USAGE}");
             return ExitCode::from(2);
@@ -149,13 +152,20 @@ fn main() -> ExitCode {
     let path = Path::new(file);
     let result = match command.as_str() {
         "check" => {
-            println!("{} routes, no mistakes found", out.footprints.len());
+            for w in &out.warnings {
+                eprintln!("warning: {}\n", explain(w, &files));
+            }
+            println!("{} routes, no mistakes found", out.routes);
             Ok(())
         }
         "trace" => {
             for f in &out.footprints {
                 println!("{f}");
             }
+            Ok(())
+        }
+        "describe" => {
+            println!("{}", out.json);
             Ok(())
         }
         "build" => server(path, &out.rust, true).map(|p| println!("{}", p.display())),

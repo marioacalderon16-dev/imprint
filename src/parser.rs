@@ -37,6 +37,15 @@ pub struct Data {
     pub was: Option<String>,
     pub fields: Vec<Field>,
     pub uniques: Vec<(Pos, Vec<String>)>,
+    pub conditions: Vec<Condition>,
+}
+
+/// `pending when status == "requested"`: a name for something its fields say.
+#[derive(Debug)]
+pub struct Condition {
+    pub pos: Pos,
+    pub name: String,
+    pub is: Expr,
 }
 
 #[derive(Debug)]
@@ -118,6 +127,8 @@ pub struct Query {
     pub newest: bool,
     /// It says in which order, even if it is the usual one.
     pub ordered: bool,
+    /// `pinned first`: the field whose yes goes before its no.
+    pub first: Option<(Pos, String)>,
     pub per_page: Option<i64>,
     pub otherwise: Option<Else>,
 }
@@ -185,11 +196,13 @@ pub struct Program {
 pub struct Parser {
     toks: Vec<(Tok, Pos)>,
     at: usize,
+    /// Reading a `where`, not inside brackets.
+    filtering: bool,
 }
 
 /// Adds a file to the program, and gives the files it uses.
 pub fn parse(toks: Vec<(Tok, Pos)>, out: &mut Program) -> Res<Vec<(Pos, String)>> {
-    let mut p = Parser { toks, at: 0 };
+    let mut p = Parser { toks, at: 0, filtering: false };
     let mut uses = vec![];
     while p.word("use") {
         let pos = p.pos();
@@ -351,6 +364,8 @@ impl Parser {
                     return Err(Diag::new(pos, format!("{} has two default values", f.name)));
                 }
                 f.default = Some(self.default()?);
+            } else if self.names_condition() && !self.is_word("was") && !self.is_word("from") {
+                return Ok(f);
             } else if !matches!(self.ahead(1), Tok::Sym("(" | ":")) && self.word("unique") {
                 f.unique = true;
             } else if *self.ahead(1) != Tok::Sym(":") && self.word("private") {
@@ -380,10 +395,15 @@ impl Parser {
         }
     }
 
+    /// `pending when ...`, and not a word before a field called `when`.
+    fn names_condition(&self) -> bool {
+        matches!(self.peek(), Tok::Word(_)) && *self.ahead(1) == Tok::Word("when".into()) && *self.ahead(2) != Tok::Sym(":")
+    }
+
     fn data(&mut self, pos: Pos) -> Res<Data> {
         let name = self.data_name()?;
         let was = if self.word("was") { Some(self.data_name()?) } else { None };
-        let mut d = Data { pos, name, was, fields: vec![], uniques: vec![] };
+        let mut d = Data { pos, name, was, fields: vec![], uniques: vec![], conditions: vec![] };
         self.need_sym("{")?;
         while !self.sym("}") {
             let pos = self.pos();
@@ -395,6 +415,10 @@ impl Parser {
                     self.sym(",");
                 }
                 d.uniques.push((pos, names));
+            } else if self.names_condition() {
+                let name = self.low_name("a condition name")?;
+                self.next();
+                d.conditions.push(Condition { pos, name, is: self.expr()? });
             } else {
                 d.fields.push(self.field()?);
             }
@@ -585,6 +609,7 @@ impl Parser {
 
     fn args(&mut self) -> Res<Vec<Arg>> {
         self.need_sym("(")?;
+        let filtering = std::mem::replace(&mut self.filtering, false);
         let mut out = vec![];
         while !self.sym(")") {
             let pos = self.pos();
@@ -596,6 +621,7 @@ impl Parser {
                 return self.fail("`,` or `)`");
             }
         }
+        self.filtering = filtering;
         Ok(out)
     }
 
@@ -702,8 +728,10 @@ impl Parser {
             },
             Tok::Str(s) => Kind::Str(s),
             Tok::Sym("(") => {
+                let filtering = std::mem::replace(&mut self.filtering, false);
                 let e = self.expr()?;
                 self.need_sym(")")?;
+                self.filtering = filtering;
                 e.kind
             }
             Tok::Sym(".") => Kind::Own(self.name("a field name")?),
@@ -743,11 +771,16 @@ impl Parser {
     }
 
     fn query(&mut self, pos: Pos, pick: Pick) -> Res<Expr> {
-        let mut q = Query { data: self.data_name()?, pick, filter: None, newest: false, ordered: false, per_page: None, otherwise: None };
+        let mut q = Query { data: self.data_name()?, pick, filter: None, newest: false, ordered: false, first: None, per_page: None, otherwise: None };
+        // `count` and `any` have no order or pages: inside a `where`, what
+        // follows them is for the query that is being filtered.
+        let theirs = self.filtering && matches!(pick, Pick::Count | Pick::Any);
         if self.word("where") {
+            let filtering = std::mem::replace(&mut self.filtering, true);
             q.filter = Some(Box::new(self.expr()?));
+            self.filtering = filtering;
         }
-        while *self.peek() == Tok::Sym(",") {
+        while !theirs && *self.peek() == Tok::Sym(",") {
             match self.ahead(1).clone() {
                 Tok::Word(w) if (w == "newest" || w == "oldest") && *self.ahead(2) == Tok::Word("first".into()) => {
                     if !matches!(pick, Pick::Many | Pick::One) {
@@ -758,6 +791,18 @@ impl Parser {
                     }
                     q.newest = w == "newest";
                     self.at += 3;
+                }
+                Tok::Word(w) if !upper(&w) && *self.ahead(2) == Tok::Word("first".into()) => {
+                    self.next();
+                    let pos = self.pos();
+                    if !matches!(pick, Pick::Many | Pick::One) {
+                        return Err(Diag::new(pos, format!("`{w} first` changes nothing here: this only looks at how many there are")));
+                    }
+                    if let Some((_, before)) = &q.first {
+                        return Err(Diag::new(pos, if *before == w { "the order is given twice".into() } else { format!("only one field can go first, and {before} already does") }));
+                    }
+                    q.first = Some((pos, w));
+                    self.at += 2;
                 }
                 Tok::Int(n) if *self.ahead(2) == Tok::Word("per".into()) => {
                     if pick != Pick::Many {
@@ -775,7 +820,15 @@ impl Parser {
                     }
                     q.per_page = Some(n);
                 }
-                _ => break,
+                _ => {
+                    // `author.admin first` or `.pinned first`
+                    let path = (1..).take_while(|n| matches!(self.ahead(*n), Tok::Word(_) | Tok::Sym("."))).last().unwrap_or(0);
+                    if path > 1 && *self.ahead(path) == Tok::Word("first".into()) && (1..path).any(|n| *self.ahead(n) == Tok::Sym(".")) {
+                        self.next();
+                        return Err(Diag::new(self.pos(), format!("only a field of {} itself can go first, by its name alone", q.data)));
+                    }
+                    break;
+                }
             }
         }
         if pick == Pick::One {

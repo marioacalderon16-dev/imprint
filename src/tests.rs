@@ -34,8 +34,20 @@ fn traces(route: &str) -> Vec<String> {
 }
 
 #[test]
+fn a_new_secret_closes_sessions() {
+    let rust = |route: &str| build(&format!("{BASE}\n{route}\n")).unwrap_or_else(|d| panic!("{}", d.msg)).rust;
+    let t = traces("post /x(password: User.password) by User\n  change me(password)");
+    assert!(t[0].contains("writes   User.password, sessions"), "{}", t[0]);
+    assert!(rust("post /x(password: User.password) by User\n  change me(password)").contains("v_me.id, Some(headers))"));
+    // Whoever is not known has no session to keep.
+    assert!(rust("post /x/{user}(password) public\n  change user(password)").contains("v_user.id, None)"));
+    assert!(!rust("post /x(name: User.name) by User\n  change me(name)").contains("close_sessions"));
+}
+
+#[test]
 fn rejects_mistakes() {
     for (route, wanted) in [
+        ("get /x public -> Text\n  \"a\" -1", "this is Text, and Int is needed here"),
         ("get /posts(page) -> [Post]\n  Post, 5 per page", "who can use get /posts"),
         ("get /posts public -> [Post]\n  Post", "no limit"),
         ("get /posts public -> [Post]\n  Post, 5 per page", "take a `page`"),
@@ -92,6 +104,11 @@ fn rejects_mistakes() {
         ("get /x(page) public -> [Post]\n  Post, newest first, oldest first, 5 per page", "order is given twice"),
         ("get /x(page) public -> [Post]\n  Post, 5 per page, newest first, 20 per page", "size of the page is given twice"),
         ("get /x/{post} public -> Int\n  count Comment where post.title == \"a\"", "write the field as .post"),
+        // Another field with a dot says nothing of this one.
+        ("get /x/{post}(body: Text) public -> Int\n  count Comment where .post == post and body == \"a\"", "write the field as .body"),
+        ("get /x/{post}(body: Text) public -> Int\n  count Comment where .post == post and author.name == body", "or give the other one another name"),
+        // Nor does the one of a query inside.
+        ("post /x(title: Text) public\n  remove Post where title == \"a\" and (any Post where .title == title)", "write the field as .title"),
         ("get /x public -> Int\n  count Comment where body.title == \"a\"", "Text has no fields"),
         ("get /x public -> Int\n  count Comment where post.nope == \"a\"", "Post has no field nope"),
         ("get /x public -> Int\n  count Comment where post.author", "needs a yes or no"),
@@ -212,6 +229,48 @@ fn rejects_mistakes() {
         ("get /x(page = 2) public -> [Post]\n  Post, 5 per page", "already starts at 1"),
         ("get /x public -> Bool\n  any User, newest first", "changes nothing"),
         ("get /x public -> User\n  one User, 1 per page else missing", "only a list has pages"),
+        ("data C { a: Bool, x when y, y when z, z when y }", "y needs itself"),
+        ("data C { a: Bool, x when a, x when a }", "C already has x"),
+        ("data C { a: Bool, a when a }", "C already has a"),
+        ("data C { a: Bool, me when a }", "always who is asking"),
+        ("data C { a: Int, x when a }", "a condition is a yes or no, and this is Int"),
+        ("data C { a: Int, x when b == 1 }", "C has no field b"),
+        ("data C { a: Int, x when a + 1 == 2 }", "does not calculate"),
+        ("data C { at: Time, x when at > now - 1 day }", "does not calculate"),
+        ("data C { u: User, x when u.name == \"a\" }", "the fields of its own C"),
+        ("data C { a: Int, x when count User == a }", "the fields of its own C"),
+        ("data C { a: Int?, x when a > 1 }", "has no order"),
+        ("data C { a: Int, b: Bool, x when (a == 1) == b }", "not the result of another comparison"),
+        ("data C { a: Bool, b: Bool, x when a }\n\nget /x public -> Int\n  count C where b == (x and b)", "not the result of another comparison"),
+        ("data C { a: Bool?, x when a }", "this is Bool?"),
+        ("data C { a: Bool, was when a }", "cannot be called was"),
+        ("data C { a: Bool, b: Int, from when a }", "cannot be called from"),
+        ("data C { x when true }\n\nget /x(c?: C) public -> Bool\n  c.x", "may be none"),
+        ("data C { a: Bool, x0 when a and a and a, x1 when x0 and x0 and x0, x2 when x1 and x1 and x1, x3 when x2 and x2 and x2, x4 when x3 and x3 and x3, x5 when x4 and x4 and x4 }", "this is too long"),
+        ("data C { p: Secret, x when p == \"a\" }", "Secret cannot be compared"),
+        ("data C { a: Bool, x when a }\n\npost /x/{c} public\n  change c(x: true)", "x is a condition of C, not a field"),
+        ("data C { a: Bool, x when a, b: Bool from x }", "x is a condition of C, not a field"),
+        ("data C { a: Bool, x when a, unique (x) }", "x is a condition of C, not a field"),
+        ("data C { a: Bool, x when a }\n\nget /x(page) public -> [C]\n  C, x first, 5 per page", "x is a condition of C, not a field"),
+        ("data C { a: Bool, x when a }\n\nget /x(x: Bool) public -> Int\n  count C where x", "write the condition as .x"),
+        ("data C { a: Bool, x when a }\ndata E { c: C? }\n\nget /x/{e} public -> Bool\n  e.c.x", "may be none"),
+        ("data C { n: Text?, x when n != none }\n\npost /x/{c} public\n  need c.x else missing\n  change c(n: none)\n  later mail.send(to: c.n)", "may be none"),
+        ("data C { n: Text?, x when n != none }\n\npost /x/{c} public\n  if not c.x\n    later mail.send(to: c.n)", "may be none"),
+        ("get /x(page) public -> [Post]\n  Post, pinned first, 5 per page", "Post has no field pinned"),
+        ("get /x(page) public -> [Post]\n  Post, title first, 5 per page", "only a Bool can go first, and title is Text"),
+        ("get /x(page) public -> [Post]\n  Post, created first, 5 per page", "only a Bool can go first, and created is Time"),
+        ("data Opt { a: Bool? }\n\nget /x(page) public -> [Opt]\n  Opt, a first, 5 per page", "a may be none"),
+        ("get /x(page) public -> [Post]\n  Post, public_ first, newest first, public_ first, 5 per page", "order is given twice"),
+        ("data Two { a: Bool, b: Bool }\n\nget /x(page) public -> [Two]\n  Two, a first, b first, 5 per page", "only one field can go first, and a already does"),
+        ("get /x(page) public -> [Comment]\n  Comment, post.public_ first, 5 per page", "only a field of Comment itself"),
+        ("get /x(page) public -> [Post]\n  Post, .public_ first, 5 per page", "only a field of Post itself"),
+        ("get /x public -> Int\n  count Post, public_ first", "changes nothing"),
+        ("get /x public -> Int\n  count Post where any User, public_ first", "changes nothing"),
+        ("get /x public -> Post\n  one Post where (any User, public_ first) else missing", "changes nothing"),
+        ("get /x public -> Post\n  one Post where any User, 5 per page else missing", "only a list has pages"),
+        ("post /x(page) public\n  later mail.ask(to: \"a\") as r\n    page = 0\n    for p in Post, 5 per page\n      change p(title: r.word)\n  else\n    add User(name: \"a\", email: \"a\", password: \"12345678\")", "page already has a value"),
+        ("get /x public -> Bool\n  any Post, public_ first", "changes nothing"),
+        ("post /x public\n  remove Post where title == \"a\", public_ first", "and nothing else"),
     ] {
         let got = error(route);
         assert!(got.contains(wanted), "wanted {wanted:?}, got {got:?} for:\n{route}");
@@ -299,6 +358,184 @@ fn none_has_a_type() {
 fn one_respects_the_order() {
     let out = rust("get /a public -> Post\n  one Post, newest first else missing\n\nget /b public -> Post\n  one Post, oldest first else missing");
     assert!(out.contains("ORDER BY id DESC LIMIT 1") && out.contains("ORDER BY id LIMIT 1"));
+}
+
+#[test]
+fn a_yes_can_go_first() {
+    let src = "get /a(page) public -> [Post]
+  Post, public_ first, newest first, 5 per page
+
+get /b(page) public -> [Post]
+  Post, 5 per page, oldest first, public_ first
+
+get /c public -> Post
+  one Post where title == \"a\", public_ first else missing
+
+get /d(page, public_: Bool) public -> [Post]
+  Post where author.name == \"a\", public_ first, 5 per page
+
+post /e public
+  for p in Post, public_ first
+    change p(title: \"x\")
+
+patch /f/{post}(public_) public -> Post
+  change post
+";
+    let out = rust(src);
+    for sql in [
+        r#"ORDER BY \"public_\" DESC, id DESC LIMIT 5 OFFSET $1"#,
+        r#"ORDER BY \"public_\" DESC, id LIMIT 5 OFFSET $1"#,
+        r#"ORDER BY \"public_\" DESC, id LIMIT 1""#,
+        r#"ORDER BY \"Post\".\"public_\" DESC, \"Post\".id LIMIT 5 OFFSET $2"#,
+        r#"ORDER BY \"public_\" DESC, id FOR UPDATE"#,
+    ] {
+        assert!(out.contains(sql), "{sql}\n{out}");
+    }
+    let t = traces(src);
+    assert!(t[0].contains("reads    Post\n"), "{}", t[0]);
+    assert!(t[5].contains("affects  GET /a, GET /b, GET /c, GET /d\n"), "{}", t[5]);
+}
+
+const CONDITIONS: &str = "data Bill {
+  author: User, state: Choice(open, paid) = \"open\", receipt: Text?, due: Time?, when: Bool = false private
+  pending when state == \"open\"
+  payable when pending and receipt != none
+  late when due != none and due < now
+  fine when not late
+}
+data Line { bill: Bill, other: Bill? }
+";
+
+#[test]
+fn a_condition_is_what_it_says() {
+    let src = format!("{CONDITIONS}
+get /a/{{bill}} public -> Text
+  need bill.payable else missing
+  bill.receipt
+
+get /b(page) public -> [Bill]
+  Bill where payable and fine, 5 per page
+
+get /c/{{line}} public -> Bool
+  line.bill.payable
+
+get /d public -> Int
+  count Line where not other.fine or bill.pending
+");
+    let out = rust(&src);
+    for code in [
+        r#"if !(((v_bill.f_state.clone() == "open".to_string()) && (v_bill.f_receipt.clone() != None::<String>)))"#,
+        "let out = given(v_bill.f_receipt.clone())?;",
+        r#"WHERE (((\"state\" = $1) AND (\"receipt\" IS NOT NULL)) AND (NOT COALESCE(((\"due\" IS NOT NULL) AND (\"due\" < $2)), false)))"#,
+        "let out = { let v_it = load::<Bill>(&mut *c, v_line.f_bill.clone(), false).await?; ((v_it.f_state",
+        // Without a record nothing is so, and the `not` of the condition does not change it.
+        r#"((NOT ((\"Line\".\"other\" IS NOT NULL) AND (NOT COALESCE("#,
+    ] {
+        assert!(out.contains(code), "{code}\n{out}");
+    }
+    let t = traces(&src);
+    assert!(t[1].contains("reads    Bill\n"), "{}", t[1]);
+    assert!(t[3].contains("reads    Bill.due, Bill.state, Line.bill, Line.id, Line.other\n"), "{}", t[3]);
+    // It is not something the database keeps, nor part of an answer.
+    assert!(!out.contains(r#""payable""#) && !out.contains("f_payable"));
+}
+
+#[test]
+fn a_condition_is_a_yes_or_no_like_any_other() {
+    let out = rust("data C { a: Int?, b: Bool?, w: Bool, ok when a != none and a > 0, sure when b != none and not b, same when ok == w }
+get /a public -> Int
+  count C where ok == false
+
+get /b(x?: Bool) public -> Int
+  count C where w != ok or ok == x
+
+get /c public -> Int
+  count C where sure
+
+get /d public -> Int
+  count C where not same
+");
+    for sql in [
+        r#"WHERE (COALESCE(((\"a\" IS NOT NULL) AND (\"a\" > $1)), false) = $2)"#,
+        r#"(\"w\" <> COALESCE("#,
+        r#"false) IS NOT DISTINCT FROM $3)"#,
+        r#"WHERE ((\"b\" IS NOT NULL) AND (NOT (\"b\" IS NOT DISTINCT FROM $1)))"#,
+    ] {
+        assert!(out.contains(sql), "{sql}\n{out}");
+    }
+}
+
+#[test]
+fn a_field_can_be_called_when() {
+    let out = rust("data D { private: Bool, a: Int was when private }
+data E { when: Int, a: Int from when private, b: Bool private when2 when a > 1 }
+data F { a: Int was when }
+get /d/{d} public -> D
+  d
+");
+    assert!(out.contains(r#"name: "a".into(), was: Some("when".into())"#));
+    assert!(out.contains(r#"json!({"id": self.id, "created": self.created, "private": self.f_private})"#), "{out}");
+}
+
+#[test]
+fn a_condition_is_checked_again_after_an_answer() {
+    let out = rust(&format!("{CONDITIONS}
+post /a/{{bill}} public
+  later mail.ask(to: \"a\") as r
+    if bill.pending
+      change bill(state: \"paid\", receipt: r.word)
+  else
+    change bill(receipt: none)
+"));
+    assert!(out.contains(r#"let mut v_bill = load::<Bill>(&mut *c, captured(state, "bill")?, false).await?;"#) || out.contains(r#"captured(state, "bill")?, true)"#), "{out}");
+    assert!(out.contains(r#"if (v_bill.f_state.clone() == "open".to_string()) {"#), "{out}");
+}
+
+#[test]
+fn what_follows_a_question_in_a_where_is_for_the_query() {
+    let out = rust("get /a public -> Post
+  one Post where any User, public_ first else missing
+
+get /b(page) public -> [Post]
+  Post where id > count User where name == \"a\", 5 per page, public_ first, newest first
+
+get /c(page) public -> [Post]
+  Post where public_ and any User where any Job, newest first, 6 per page
+
+get /d public -> Post
+  one Post where author == one User where any Job, newest first else missing, public_ first else missing
+");
+    for sql in [
+        r#"ORDER BY \"public_\" DESC, id LIMIT 1""#,
+        r#"ORDER BY \"public_\" DESC, id DESC LIMIT 5 OFFSET $2"#,
+        r#"ORDER BY id DESC LIMIT 6 OFFSET $2"#,
+        r#"FROM \"User\" WHERE $1 ORDER BY id DESC LIMIT 1""#,
+    ] {
+        assert!(out.contains(sql), "{sql}\n{out}");
+    }
+}
+
+#[test]
+fn the_page_waits_for_the_answer() {
+    let out = rust("post /x(page) public
+  later mail.ask(to: \"a\") as r
+    later mail.ask(to: r.word) as s
+      for p in Post, public_ first, 5 per page
+        change p(title: s.word)
+    else
+      remove Post where title == \"a\"
+  else
+    remove Post where title == \"b\"
+");
+    assert_eq!(out.matches(r#"let mut v_page: i64 = captured(state, "page")?;"#).count(), 2);
+}
+
+#[test]
+fn newest_and_oldest_are_always_the_creation() {
+    let src = "data Odd { newest: Bool, oldest: Text, first: Bool }\n\nget /a(page) public -> [Odd]\n  Odd, newest first, 5 per page\n\nget /b(page) public -> [Odd]\n  Odd where newest, oldest first, 6 per page\n\nget /c(page) public -> [Odd]\n  Odd, first first, 7 per page";
+    let out = rust(src);
+    assert!(out.contains("ORDER BY id DESC LIMIT 5") && out.contains("ORDER BY id LIMIT 6"));
+    assert!(out.contains(r#"ORDER BY \"first\" DESC, id LIMIT 7"#));
 }
 
 #[test]
@@ -758,5 +995,255 @@ fn from_ends_where_the_next_field_begins() {
         r#"name: "unique".into()"#,
     ] {
         assert!(out.contains(code), "{code}\n{out}");
+    }
+}
+
+fn warnings(routes: &str) -> Vec<String> {
+    match build(&format!("{BASE}\n{routes}\n")) {
+        Ok(o) => o.warnings.into_iter().map(|w| w.msg).collect(),
+        Err(d) => panic!("{:?}: {}", d.pos, d.msg),
+    }
+}
+
+/// Where the records are locked together, in the Rust of the only route that does it.
+fn together(route: &str) -> usize {
+    match build(&format!("{BASE}\n{route}\n")) {
+        Ok(o) => o.rust.matches("lock_many(&mut *c").count() + o.rust.matches("{ let mut ids: Vec<i64> = vec![]; ids.extend(Some(v_").count(),
+        Err(d) => panic!("{:?}: {}", d.pos, d.msg),
+    }
+}
+
+#[test]
+fn locks_records_of_the_same_data_in_order() {
+    for (route, times) in [
+        // One after the other, even with a check in between.
+        ("post /a public\n  a = one Job where tries == 1 else missing\n  need a.tries > 0 else conflict \"no\"\n  b = one Job where tries == 2 else missing\n  change a(tries: 3)\n  change b(tries: 4)", 1),
+        // The path and what comes next.
+        ("post /jobs/{job} public\n  b = one Job where tries == 2 else missing\n  change job(tries: 3)\n  change b(tries: 4)", 1),
+        ("post /a(x: Job, y: Job) public\n  change x(tries: 3)\n  change y(tries: 4)", 1),
+        // Only one of them changes.
+        ("post /a public\n  a = one Job where tries == 1 else missing\n  b = one Job where tries == 2 else missing\n  change a(tries: b.tries)", 0),
+        ("post /jobs/{job} public\n  change job(tries: 3)", 0),
+        // Each turn, and a list in another order.
+        ("post /a public\n  for c in Comment where body == \"a\"\n    p = c.post\n    change p(title: \"b\")", 1),
+        ("post /a public\n  for j in Job where tries == 1, newest first\n    change j(tries: 2)", 1),
+        ("post /a public\n  for j in Job where tries == 1\n    change j(tries: 2)", 0),
+        ("post /a public\n  jobs = Job where tries == 1, newest first\n  for j in jobs\n    change j(tries: 2)", 1),
+        ("post /a public\n  jobs = Job where tries == 1, newest first\n  for j in jobs\n    add Job(tries: j.tries)", 0),
+    ] {
+        assert_eq!(together(route), times, "{route}");
+        assert!(warnings(route).is_empty(), "{route}");
+    }
+}
+
+#[test]
+fn locking_early_changes_nothing_else() {
+    let rust = |route: &str| build(&format!("{BASE}\n{route}\n")).unwrap_or_else(|d| panic!("{:?}: {}", d.pos, d.msg)).rust;
+    // What the `where` adds is added once.
+    let adds = "post /a public\n  for j in Job where tries == (add Job()).tries, newest first\n    change j(tries: 2)";
+    assert_eq!(rust(adds).matches("INSERT INTO").count(), 1);
+    assert!(matches!(warnings(adds).as_slice(), [w] if w.contains("this `where` also changes something")));
+    // What can refuse the request waits for the `need` before it.
+    let refuses = "post /a public\n  a = one Job where tries == 1 else missing\n  need false else conflict \"off\"\n  b = one Job where tries == (one Post else missing).id else missing\n  change a(tries: 3)\n  change b(tries: 4)";
+    let code = rust(refuses);
+    assert_eq!(code.matches("Error::missing(\"Post\")").count(), 1);
+    assert!(code.find("Error::conflict(\"off\")") < code.find("Error::missing(\"Post\")"));
+    assert_eq!(warnings(refuses).len(), 1);
+    // The marks of the compiler are not texts of the program.
+    let texts = rust("post /a(x: Job, y: Text = \"/*lock Job*/ /*isolation*/\") public -> Text\n  change x(tries: 1)\n  y");
+    assert!(texts.contains("/*lock Job*/ /*isolation*/"));
+    assert!(!texts.contains('\u{3}'));
+}
+
+#[test]
+fn what_follows_an_answer_is_not_a_route() {
+    let ask = "  later mail.ask(to: \"x\") as r\n    change a(tries: 1)\n  else\n    change a(tries: 2)\n";
+    let out = build(&format!("{BASE}\npost /a(a: Job) public\n{ask}{ask}")).ok().unwrap();
+    assert_eq!((out.routes, out.footprints.len()), (1, 3));
+    // Two that do the same are written once.
+    assert_eq!(out.rust.matches("async fn r0_then").count(), 1);
+}
+
+#[test]
+fn answers_lock_in_the_order_that_is_checked() {
+    let code = build(&format!("{BASE}\npost /a(a: Job, b: Job, c: Post, d: Post) public\n  later mail.ask(to: \"x\") as r\n    change a(tries: 1)\n    change b(tries: 1)\n    change c(title: \"x\")\n    change d(title: \"x\")\n  else\n    change a(tries: 2)\n")).ok().unwrap().rust;
+    let then = &code[code.find("_then0(c").unwrap()..];
+    let at = |d: &str| then.find(&format!("lock_many(&mut *c, {d:?}")).unwrap();
+    assert!(at("Job") < at("Post"));
+    // One of each is locked when it is read, by name: here Post goes first.
+    let single = "post /a(a: Post, b: Job) public\n  later mail.ask(to: \"x\") as r\n    change a(title: \"x\")\n    change b(tries: 1)\n  else\n    change b(tries: 2)";
+    assert!(warnings(single).is_empty());
+}
+
+#[test]
+fn warns_of_locks_without_an_order() {
+    // Which one is second depends on the first.
+    let chained = "post /a public\n  a = one Job where tries == 1 else missing\n  b = one Job where tries == a.tries else missing\n  change a(tries: 3)\n  change b(tries: 4)";
+    assert!(matches!(warnings(chained).as_slice(), [w] if w.starts_with("Job records are locked here after others of the same data")));
+    let turns = "post /a public\n  for c in Comment where body == \"a\"\n    j = one Job where tries == 1 else missing\n    change j(tries: 2)";
+    assert_eq!(warnings(turns).len(), 1);
+    // A change before it can say another record.
+    for changes in ["  x = change job(tries: 3)\n", "  need (change job(tries: 3)).tries == 3 else conflict \"no\"\n"] {
+        let after = format!("post /jobs/{{job}} public\n{changes}  b = one Job where tries == job.tries else missing\n  change b(tries: 4)");
+        assert_eq!((together(&after), warnings(&after).len()), (0, 1), "{after}");
+    }
+    let turn = |lines: &str| format!("post /a(p: Post, x: Bool, post: Post) public\n  for c in Comment where body == \"a\"\n{lines}    q = c.post\n    change q(title: \"b\")");
+    for (lines, times) in [
+        ("    change c(post: p)\n", 0),
+        ("    change c\n", 0),
+        ("    if x\n      change c(post: p)\n", 0),
+        ("    if (change c(post: p)).body == \"a\"\n      change c(body: \"d\")\n", 0),
+        ("    change c(body: \"b\")\n", 1),
+    ] {
+        assert_eq!((together(&turn(lines)), warnings(&turn(lines)).len()), (times, 1 - times), "{lines}");
+    }
+    // Only some turns get there.
+    let some = turn("    if x\n      o = c.post\n      change o(title: \"c\")\n");
+    let code = build(&format!("{BASE}\n{some}\n")).ok().unwrap().rust;
+    assert_eq!((code.matches("ids.extend(all.iter()").count(), warnings(&some).len()), (1, 1));
+    // Locked before only in a branch, and here after another.
+    let nested = "post /a(x: Bool) public\n  if x\n    p = one Post else missing\n    change p(title: \"b\")\n  j = one Job else missing\n  change j(tries: 2)\n  q = one Post else missing\n  change q(title: \"c\")";
+    assert!(matches!(warnings(nested).as_slice(), [a, b] if a.contains("after others of the same data") && b.contains("is locked before")));
+    // Only one of the two happens.
+    let either = "post /a(x: Bool) public\n  if x\n    a = one Job where tries == 1 else missing\n    change a(tries: 3)\n  else\n    b = one Job where tries == 2 else missing\n    change b(tries: 4)";
+    assert!(warnings(either).is_empty());
+    // But another request can take the other branch.
+    let (p, j) = ("    p = one Post else missing\n    change p(title: \"b\")\n", "    j = one Job else missing\n    change j(tries: 2)\n");
+    let branches = |yes: String, no: String| warnings(&format!("post /a(x: Bool) public\n  if x\n{yes}  else\n{no}"));
+    assert!(matches!(branches(format!("{p}{j}"), format!("{j}{p}")).as_slice(), [w] if w.contains("is locked before")));
+    assert!(branches(format!("{p}{j}"), format!("{p}{j}")).is_empty());
+    // What only one of them locks has no order with the other.
+    assert!(branches(format!("{p}{j}"), j.into()).is_empty());
+
+    let one = "post /a public\n  p = one Post where title == \"a\" else missing\n  j = one Job where tries == 1 else missing\n  change p(title: \"b\")\n  change j(tries: 2)";
+    let other = "post /b public\n  j = one Job where tries == 1 else missing\n  p = one Post where title == \"a\" else missing\n  change p(title: \"b\")\n  change j(tries: 2)";
+    assert!(warnings(one).is_empty());
+    assert!(matches!(warnings(&format!("{one}\n{other}")).as_slice(), [w] if w.contains("is locked before") && w.contains("in another place")));
+}
+
+#[test]
+fn describes_the_program() {
+    let json = |routes: &str| build(&format!("{BASE}\n{routes}\n")).ok().unwrap().json;
+    let has = |json: &str, parts: &[&str]| {
+        for p in parts {
+            assert!(json.contains(p), "{p}\n{json}");
+        }
+    };
+    let program = json(
+        "post /posts/{post}/x(title, tries: Job.tries = 3, at: Time = now - 2 days, who: User, said: Text(1..9) = \"a\\\"\\\\\\n\") by post.author -> Post with author\n  later mail.ask(to: \"x\") as r\n    change post(note: r.word)\n  else\n    change post(note: none)\n  change post(title)\n\
+         get /posts(page) public -> [Post]\n  Post, 5 per page\n\
+         get /n public -> Int\n  count Job",
+    );
+    has(&program, &[
+        "\"format\": 1",
+        r#"{"name":"state","type":{"is":"Choice","options":["open","shut"]},"optional":false,"default":"open","unique":false,"private":false}"#,
+        r#""unique":[["post","body"]]"#,
+        r#"{"name":"ask","params":["#,
+        r#""route":"POST /posts/{post}/x","method":"POST","path":"/posts/{post}/x","who":"by post.author","ids":[{"name":"post","data":"Post"}]"#,
+        // Borrowed types come with their limits, and a default makes it not required.
+        r#"{"name":"tries","type":{"is":"Int","min":0,"max":9},"required":false,"default":3}"#,
+        r#"{"name":"at","type":{"is":"Time"},"required":false,"default":{"now":-172800}}"#,
+        r#"{"name":"who","type":{"is":"Ref","data":"User"},"required":true}"#,
+        r#""default":"a\"\\\u000a"}"#,
+        r#""returns":{"is":"Record","data":"Post","with":["author"]}"#,
+        r#""answers":[{"route":"POST /posts/{post}/x > mail.ask answers""#,
+        r#""affects":["GET /posts"]"#,
+        r#""returns":{"is":"List","data":"Post","with":[],"perPage":5}"#,
+        r#""returns":{"is":"Int"}"#,
+    ]);
+    // The size of the page also has a name, but not when it can be two.
+    has(&json("get /p(page) public -> [Post]\n  x = Post, 5 per page\n  x"), &["\"perPage\":5"]);
+    assert!(!json("get /p(page, a: Bool) public -> [Post]\n  x = Post, 5 per page\n  if a\n    x = Post, 6 per page\n  x").contains("perPage"));
+    has(&json("post /out by User\n  logout"), &["\"returns\":null"]);
+}
+
+#[test]
+fn warns_of_records_nobody_checks() {
+    for (route, wanted) in [
+        ("get /x/{post} by User -> Post\n  post", "any User can read any Post here, because post.author is never compared"),
+        ("get /x/{post} by User -> Text\n  t = post.title\n  t", "can read any Post"),
+        ("post /x/{post}(title) by User\n  change post(title)", "can change any Post"),
+        ("post /x/{post} by User\n  if post.public_\n    p = post\n    change p(title: \"a\")", "can change any Post"),
+        ("delete /x/{post} by User\n  remove post", "can remove any Post"),
+        // Through another record.
+        ("delete /x/{comment} by User\n  remove comment", "comment.post.author is never compared"),
+        // Being the author of one says nothing of the other.
+        ("delete /x/{post}/{comment} by post.author\n  remove comment", "can remove any Comment"),
+        ("post /x/{user}(password: User.password) by User\n  change user(password)", "because user is never compared"),
+        // These say who cannot, or how many times.
+        ("delete /x/{user} by User\n  need user != me else missing\n  remove user", "can remove any User"),
+        ("delete /x/{post} by User\n  need not (post.author == me) else missing\n  remove post", "can remove any Post"),
+        ("delete /x/{post} by User\n  need (count Post where author == me) < 9 else missing\n  remove post", "can remove any Post"),
+    ] {
+        let w = warnings(route);
+        assert!(matches!(w.as_slice(), [w] if w.contains(wanted)), "{route}\n{w:?}");
+    }
+    for route in [
+        "get /x/{post} public -> Post\n  post",
+        "get /x/{user} by User -> User\n  user",
+        "get /x/{job} by User -> Job\n  job",
+        "post /x/{post}(body) by User\n  add Comment(post, body)",
+        "delete /x/{post} by post.author\n  remove post",
+        "delete /x/{post} by User\n  need post.author == me else missing\n  remove post",
+        "delete /x/{post} by User\n  need not (post.author != me) else missing\n  remove post",
+        "delete /x/{post} by User\n  mine = post.author == me\n  need mine or post.public_ else missing\n  remove post",
+        "delete /x/{post} by User\n  who = post.author\n  need me == who else missing\n  remove post",
+        "delete /x/{post} by User\n  if post.author == me\n    remove post",
+        "delete /x/{post} by User\n  need me.name == \"admin\" else missing\n  remove post",
+        "delete /x/{post} by User\n  need any Post where author == me and title == \"admin\" else missing\n  remove post",
+        "delete /x/{post}/{comment} by post.author\n  need comment.post == post else missing\n  remove comment",
+        "get /x/{post} by User -> Bool\n  post.author == me",
+    ] {
+        assert!(warnings(route).is_empty(), "{route}\n{:?}", warnings(route));
+    }
+}
+
+#[test]
+fn what_the_warning_suggests_works() {
+    let data = "data User { name: Text unique, password: Secret }\ndata Shop { owner: User }\ndata Order { shop: Shop?, note: Text }\ndata Line { order: Order?, n: Int }\ndata Doc { editor: User?, n: Int }\n";
+    for name in ["shop", "order", "line", "doc"] {
+        let route = |need: &str| build(&format!("{data}delete /x/{{{name}}} by User\n{need}  remove {name}\n")).unwrap_or_else(|d| panic!("{need}: {}", d.msg)).warnings;
+        let said = route("");
+        // Too far to say it in one line.
+        if name == "line" {
+            assert!(said[0].msg.ends_with("If only some can, say so"), "{}", said[0].msg);
+            continue;
+        }
+        let need = said[0].msg.split('`').rev().nth(1).unwrap();
+        assert!(route(&format!("  {need}\n")).is_empty(), "{need}");
+    }
+}
+
+#[test]
+fn a_name_can_be_other_things_in_other_branches() {
+    let data = "data User { name: Text unique, password: Secret }\ndata A { twin: A, n: Int }\ndata Post { author: User }\nservice s { ask(x: Text) -> (word: Text) }\n";
+    let checks = |body: &str| build(&format!("{data}post /x/{{post}}(f: Bool) by User\n{body}")).unwrap_or_else(|d| panic!("{}", d.msg)).warnings.into_iter().filter(|w| w.msg.starts_with("any User")).count();
+    let turns = "  if f\n    for b in A where n == 1\n      a = b.twin\n      change a(n: 1)\n  else\n    for a in A where n == 2\n      b = a.twin\n      change b(n: 1)\n";
+    assert_eq!(checks(turns), 0);
+    let answer = "  if f\n    later s.ask(x: \"a\") as r\n      a = r.word\n      if a == \"x\"\n        remove post\n    else\n      remove post\n  else\n    for a in A where n == 2\n      r = a.twin\n      change r(n: 1)\n";
+    assert_eq!(checks(answer), 1);
+    // Each branch has its own `who`, and both check it.
+    let both = "  if f\n    who = post.author\n    need who == me else missing\n  else\n    who = post.author\n    need who == me else missing\n  remove post\n";
+    assert_eq!(checks(both), 0);
+    // And its own `p`, so that both remove the record of the path.
+    let removes = "  if f\n    p = post\n    remove p\n  else\n    p = post\n    remove p\n";
+    assert_eq!(checks(removes), 1);
+    // The same name with another value inside a branch: it is not known whose it is.
+    let again = "  who = post.author\n  if f\n    who = me\n  need who == me else missing\n  remove post\n";
+    assert_eq!(checks(again), 1);
+}
+
+#[test]
+fn working_with_secrets_waits_for_a_turn() {
+    for (route, waits) in [
+        ("post /x(name, password) public -> Token\n  login User(name, password)", true),
+        ("post /x(name, email, password) public -> User\n  add User(name, email, password)", true),
+        ("post /x(password: User.password) by User\n  change me(password)", true),
+        ("post /x(password?: User.password) by User\n  change me(password)", true),
+        ("post /x(name: User.name) by User\n  change me(name)", false),
+        ("get /x by User -> User\n  me", false),
+    ] {
+        let rust = build(&format!("{BASE}\n{route}\n")).unwrap_or_else(|d| panic!("{}", d.msg)).rust;
+        assert_eq!(rust.contains("turn().await?;\n    let mut tries"), waits, "{route}");
     }
 }

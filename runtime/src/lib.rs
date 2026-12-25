@@ -9,11 +9,12 @@ use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, Datelike, SubsecRound, Utc};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
-use sqlx::postgres::{PgConnectOptions, PgConnection, PgPool, PgPoolOptions, PgRow};
+use sqlx::postgres::{PgConnectOptions, PgConnection, PgPool, PgPoolOptions, PgRow, PgSslMode};
 use sqlx::{AssertSqlSafe, Row};
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
+use tokio::sync::{Semaphore, SemaphorePermit};
 
 // ---------- errors ----------
 
@@ -125,6 +126,20 @@ pub async fn load_some<E: Entity>(c: &mut PgConnection, id: Option<i64>, lock: b
     }
 }
 
+/// Holds these records until the transaction ends, always from the lowest id to
+/// the highest: two that want the same ones never wait for each other.
+pub async fn lock(c: &mut PgConnection, data: &str, ids: Vec<i64>) -> Result<()> {
+    let sql = format!("SELECT id FROM \"{data}\" WHERE id = ANY($1) ORDER BY id FOR UPDATE");
+    sqlx::query(AssertSqlSafe(sql)).bind(ids).fetch_all(c).await?;
+    Ok(())
+}
+
+/// The same for records that are about to be read and held one by one, if there
+/// are any. A single one is held too: its data has an order among the others.
+pub async fn lock_many(c: &mut PgConnection, data: &str, ids: Vec<i64>) -> Result<()> {
+    if ids.is_empty() { Ok(()) } else { lock(c, data, ids).await }
+}
+
 pub fn rows<E: Entity>(rows: Vec<PgRow>) -> Result<Vec<E>> {
     Ok(rows.iter().map(E::from_row).collect::<std::result::Result<_, _>>()?)
 }
@@ -170,8 +185,9 @@ const MAX_TRIES: u64 = 50;
 
 /// `serial` is chosen by the compiler: it is on when a decision taken here
 /// depends on rows that something else could be changing.
+/// Always said: a database can have another one by default.
 pub async fn begin(pool: &PgPool, serial: bool) -> Result<Tx> {
-    Ok(if serial { pool.begin_with("BEGIN ISOLATION LEVEL SERIALIZABLE").await? } else { pool.begin().await? })
+    Ok(pool.begin_with(if serial { "BEGIN ISOLATION LEVEL SERIALIZABLE" } else { "BEGIN ISOLATION LEVEL READ COMMITTED" }).await?)
 }
 
 /// For reading: every query sees the data as it was at the first one.
@@ -389,18 +405,47 @@ fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
+/// How many routes work with secrets at once. Each takes a whole core, 19 MB and a
+/// connection to the database, and there must be some left for the others.
+fn places() -> usize {
+    std::thread::available_parallelism().map_or(1, |n| n.get() - 1).clamp(1, 4)
+}
+
+const MAX_WAIT: Duration = Duration::from_secs(5);
+
+/// A route that works with secrets waits here for its turn, before it takes a connection.
+pub async fn turn() -> Result<SemaphorePermit<'static>> {
+    static TURNS: OnceLock<Semaphore> = OnceLock::new();
+    match tokio::time::timeout(MAX_WAIT, TURNS.get_or_init(|| Semaphore::new(places())).acquire()).await {
+        Ok(t) => t.map_err(Error::internal),
+        Err(_) => Err(Error { wait: Some(MAX_WAIT.as_secs()), ..Error::new(503, "busy", "too many people are logging in, try again") }),
+    }
+}
+
+/// Runs what is slow on purpose outside the async threads. Whoever hangs up loses their
+/// turn, but not what they started: that is why it is counted here again.
+async fn slowly<T: Send + 'static>(work: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
+    static RUNNING: OnceLock<Arc<Semaphore>> = OnceLock::new();
+    let place = RUNNING.get_or_init(|| Arc::new(Semaphore::new(places()))).clone().acquire_owned().await.map_err(Error::internal)?;
+    tokio::task::spawn_blocking(move || {
+        let _place = place;
+        work()
+    })
+    .await
+    .map_err(Error::internal)?
+}
+
 fn hash_now(secret: &str) -> Result<String> {
     Ok(argon2::Argon2::default().hash_password(secret.as_bytes()).map_err(Error::internal)?.to_string())
 }
 
-/// Hashing is slow on purpose, so it runs outside the async threads.
 pub async fn hash_secret(secret: String) -> Result<String> {
-    tokio::task::spawn_blocking(move || hash_now(&secret)).await.map_err(Error::internal)?
+    slowly(move || hash_now(&secret)).await
 }
 
 async fn verify_secret(secret: String, stored: Option<String>) -> Result<bool> {
     static DUMMY: OnceLock<String> = OnceLock::new();
-    tokio::task::spawn_blocking(move || {
+    slowly(move || {
         // An unknown user costs the same time as a wrong password.
         let known = stored.is_some();
         let hash = match stored {
@@ -416,7 +461,6 @@ async fn verify_secret(secret: String, stored: Option<String>) -> Result<bool> {
         Ok(ok && known)
     })
     .await
-    .map_err(Error::internal)?
 }
 
 const MAX_LOGINS: u32 = 10;
@@ -459,25 +503,32 @@ fn logins() -> std::sync::MutexGuard<'static, Logins> {
     LOGINS.get_or_init(Mutex::default).lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// `sql` selects id and secret of the entity by its key.
-pub async fn login(c: &mut PgConnection, kind: &str, sql: &'static str, key: String, secret: String) -> Result<String> {
+/// `sql` selects id and secret of the entity by its key. `hold` locks it if that is still its secret.
+pub async fn login(c: &mut PgConnection, kind: &str, sql: &'static str, hold: &'static str, key: String, secret: String) -> Result<String> {
     // An unknown account counts too: the limit must not tell which ones exist.
     let account: [u8; 32] = Sha256::digest(format!("{kind}\0{key}")).into();
+    let row = sqlx::query(sql).bind(key).fetch_optional(&mut *c).await?;
+    // From here until the secret is checked nothing asks the database: a transaction
+    // that has to start again must not count as someone who got it wrong.
     logins().attempt(account, Instant::now()).map_err(|left| Error {
         wait: Some(left.as_secs() + 1),
         ..Error::new(429, "too_many", "too many failed logins, try again later")
     })?;
-    let row = sqlx::query(sql).bind(key).fetch_optional(&mut *c).await?;
     let (id, stored) = match &row {
         Some(r) => (r.try_get::<i64, _>(0)?, Some(r.try_get::<String, _>(1)?)),
         None => (0, None),
     };
-    if !verify_secret(secret, stored).await? {
-        return Err(Error::new(401, "unauthenticated", "wrong credentials"));
+    let wrong = || Error::new(401, "unauthenticated", "wrong credentials");
+    if !verify_secret(secret, stored.clone()).await? {
+        return Err(wrong());
     }
     logins().succeeded(&account);
+    // Checking takes a while. If the secret changed meanwhile, its sessions are already
+    // closed, and this one would stay open.
+    if sqlx::query(hold).bind(id).bind(stored).execute(&mut *c).await?.rows_affected() == 0 {
+        return Err(wrong());
+    }
     let token = hex(&random::<32>()?);
-    sqlx::query("DELETE FROM imprint_sessions WHERE expires < now()").execute(&mut *c).await?;
     sqlx::query("INSERT INTO imprint_sessions (token, kind, owner, expires) VALUES ($1, $2, $3, now() + interval '30 days')")
         .bind(hex(&Sha256::digest(token.as_bytes())))
         .bind(kind)
@@ -485,6 +536,17 @@ pub async fn login(c: &mut PgConnection, kind: &str, sql: &'static str, key: Str
         .execute(c)
         .await?;
     Ok(token)
+}
+
+/// Expired sessions no longer open anything; this is only so that they do not pile up.
+/// Not in `login`: looking at all of them there makes isolated logins start again.
+async fn sweep(pool: PgPool) {
+    loop {
+        if let Err(e) = sqlx::query("DELETE FROM imprint_sessions WHERE expires < now()").execute(&pool).await {
+            eprintln!("removing expired sessions: {e}");
+        }
+        tokio::time::sleep(Duration::from_secs(3600)).await;
+    }
 }
 
 fn token_hash(headers: &HeaderMap) -> Result<String> {
@@ -509,6 +571,18 @@ pub async fn authenticate<E: Entity>(c: &mut PgConnection, headers: &HeaderMap, 
 
 pub async fn logout(c: &mut PgConnection, headers: &HeaderMap) -> Result<()> {
     sqlx::query("DELETE FROM imprint_sessions WHERE token = $1").bind(token_hash(headers)?).execute(c).await?;
+    Ok(())
+}
+
+/// After its secret changes, whoever got in with the old one is out. `asking` is who changes it: that session stays.
+pub async fn close_sessions(c: &mut PgConnection, kind: &str, owner: i64, asking: Option<&HeaderMap>) -> Result<()> {
+    let stays = asking.map(token_hash).transpose()?;
+    sqlx::query("DELETE FROM imprint_sessions WHERE kind = $1 AND owner = $2 AND token IS DISTINCT FROM $3")
+        .bind(kind)
+        .bind(owner)
+        .bind(stays)
+        .execute(c)
+        .await?;
     Ok(())
 }
 
@@ -747,9 +821,21 @@ async fn told_to_stop() {
     drop(tokio::signal::ctrl_c().await);
 }
 
+/// Whether what is sent to the database may cross a network without encryption.
+fn exposed(db: &PgConnectOptions) -> bool {
+    let host = db.get_host();
+    let here = db.get_socket().is_some() || host.starts_with('/') || matches!(host, "localhost" | "127.0.0.1" | "::1" | "[::1]");
+    !here && matches!(db.get_ssl_mode(), PgSslMode::Disable | PgSslMode::Allow | PgSslMode::Prefer)
+}
+
 /// Runs the program: serves it, or moves its database when asked to `migrate`.
 pub async fn serve(tables: Vec<schema::Table>, services: &[&str], program: Later, routes: impl FnOnce(PgPool) -> axum::Router) -> std::result::Result<(), Fail> {
     let db = std::env::var("DATABASE_URL").map_err(|_| "DATABASE_URL is not set")?;
+    // Always connected under its name, so that a migration knows it is here.
+    let known = db.parse::<PgConnectOptions>()?.application_name(schema::SERVER);
+    if exposed(&known) {
+        eprintln!("warning: the connection to the database may not be encrypted; add sslmode=verify-full to DATABASE_URL, or at least sslmode=require");
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.split_first() {
         None => {}
@@ -763,8 +849,6 @@ pub async fn serve(tables: Vec<schema::Table>, services: &[&str], program: Later
     }
     let port: u16 = std::env::var("PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(8080);
     let host = std::env::var("HOST").unwrap_or_else(|_| "127.0.0.1".into());
-    // Always connected under its name, so that a migration knows it is here.
-    let known = db.parse::<PgConnectOptions>()?.application_name(schema::SERVER);
     let pool = PgPoolOptions::new().max_connections(10).min_connections(1).connect_with(known).await?;
     schema::prepare(&pool, SYSTEM_SCHEMA, &tables).await?;
     let orphans = sqlx::query("SELECT service, action, count(*) FROM imprint_outbox WHERE done IS NULL AND resume <> ALL($1) GROUP BY 1, 2 ORDER BY 1, 2")
@@ -775,6 +859,8 @@ pub async fn serve(tables: Vec<schema::Table>, services: &[&str], program: Later
         let (service, action, n): (String, String, i64) = (o.try_get(0)?, o.try_get(1)?, o.try_get(2)?);
         eprintln!("{n} calls to {service}.{action} wait: this program no longer has what an earlier version did with the answer");
     }
+
+    tokio::spawn(sweep(pool.clone()));
 
     let mut known = HashMap::new();
     for s in services {
@@ -830,6 +916,18 @@ mod tests {
         assert!(matches!(Answer::Accepted(json!([])).checked(useless), Answer::Unknown(_)));
         assert!(matches!(Answer::Accepted(json!({})).checked(useless), Answer::Accepted(_)));
         assert!(matches!(Answer::Refused(Value::Null).checked(useless), Answer::Refused(_)));
+    }
+
+    #[test]
+    fn warns_of_a_database_far_away_without_encryption() {
+        let seen = |url: &str| exposed(&url.parse().unwrap());
+        assert!(seen("postgres://a@db.example.com/x"));
+        assert!(seen("postgres://a@db.example.com/x?sslmode=disable"));
+        assert!(!seen("postgres://a@db.example.com/x?sslmode=require"));
+        assert!(!seen("postgres://a@db.example.com/x?sslmode=verify-full"));
+        assert!(!seen("postgres://localhost/x"));
+        assert!(!seen("postgres://a@127.0.0.1/x"));
+        assert!(!seen("postgres:///x?host=/tmp"));
     }
 
     #[test]

@@ -109,6 +109,7 @@ post /copy/{user} by User
 data Nombre [was Anterior] {
   campo: Tipo[?] [= valor] [unique] [private] [cascade] [was anterior | from cálculo]
   unique (campo, campo)
+  condicion when expresión
 }
 ```
 
@@ -128,7 +129,73 @@ Todo registro tiene además `id` (`Int`) y `created` (`Time`). Los pone Imprint:
 - `private` protege el registro, no el valor: una ruta puede responder `user.email` si lo pide de forma expresa.
 - Los nombres de datos no se pueden repetir, ni siquiera cambiando mayúsculas, y hay algunos reservados, como los de los tipos. Tampoco pueden terminar en `_pkey`, `_seq` o `_idx`, que usa la base.
 - Un campo no puede llamarse `me`, que siempre es quien pregunta. Si ya existe, se renombra: `owner: User was me`. Tampoco `tableoid`, `xmin`, `xmax`, `cmin`, `cmax` ni `ctid`, que usa la base.
+- Una condición no puede llamarse como un campo del mismo dato, ni como otra condición suya, ni `was` o `from`.
 - Un `unique` no admite textos de más de unos 2600 bytes entre todos sus campos: al guardarlos, la ruta puede responder 422.
+
+### Condiciones
+
+`condicion when expresión` da nombre a algo que dicen los campos de un registro. Se usa como un `Bool` suyo en las rutas y en un `where`:
+
+```imprint
+data Withdrawal {
+  amount: Int(1..1000000)
+  status: Choice(requested, paid, rejected) = "requested"
+  receipt: Text(4..80)?
+  due: Time?
+
+  pending when status == "requested"
+  payable when pending and receipt != none
+  late when due != none and due < now
+}
+
+service bank {
+  transfer(amount: Int) -> (receipt: Text(4..80))
+}
+
+get /late(page) public -> [Withdrawal]
+  Withdrawal where late and not payable, newest first, 20 per page
+
+post /withdrawals/{withdrawal}/pay public
+  need withdrawal.payable else conflict "it cannot be paid"
+  later bank.transfer(amount: withdrawal.amount) as reply
+    if withdrawal.pending
+      change withdrawal(status: "paid", receipt: reply.receipt)
+  else
+    if withdrawal.pending
+      change withdrawal(status: "rejected")
+
+get /withdrawals/{withdrawal}/receipt public -> Text
+  need withdrawal.payable else missing
+  withdrawal.receipt
+```
+
+- Una condición define, no protege: nada impide guardar un registro que no la cumple. Para exigirla se escribe `need`.
+- Mientras se espera la respuesta de un `later`, el registro puede cambiar. Por eso el ejemplo vuelve a mirar `pending`: sin ese `if`, pisaría lo que otra ruta haya hecho. Si el servicio ya actuó y la condición no se cumple, el programa decide qué hacer.
+- Compara los campos de su propio registro entre sí, con valores escritos o con `now`, y puede usar otras condiciones del mismo dato si no se necesitan en círculo. No calcula, no sigue referencias y no hace consultas; `.length` de un `Text` sí se admite. Con las condiciones que usa, no puede pasar de 400 valores y campos.
+- Lo que comprueba cuenta como comprobado (sección 7): después de `need withdrawal.payable`, `withdrawal.receipt` es un valor seguro.
+- Se llega a ella a través de una referencia: `line.withdrawal.payable`. En un `where`, si la referencia está vacía da `false`, y su `not` da `true`.
+- No es un campo: no se guarda ni aparece en las respuestas, no se puede cambiar, no ordena ni sirve en `unique` o `from`. Añadirla, cambiarla o quitarla no necesita migrar.
+- La huella cuenta los campos que mira.
+- Entre textos, `<`, `>` y `has` siguen en un `where` las reglas de la base, que pueden no ordenar las letras igual que una ruta.
+
+```imprint
+data Withdrawal {
+  receipt: Text?
+  payable when receipt != none
+}
+
+post /withdrawals/{withdrawal} public
+  change withdrawal(payable: true)
+# error: payable is a condition of Withdrawal, not a field
+```
+
+```imprint
+data Withdrawal {
+  cents: Int
+  big when cents / 100 > 1000
+}
+# error: a condition compares, but does not calculate
+```
 
 ## 4. Servicios
 
@@ -356,8 +423,8 @@ post /notify/{post} public
 ## 8. Consultas
 
 ```
-Dato [where condicion] [, newest first | , oldest first] [, N per page]
-one Dato [where condicion] [, newest first | , oldest first] else motivo
+Dato [where condicion] [, campo first] [, newest first | , oldest first] [, N per page]
+one Dato [where condicion] [, campo first] [, newest first | , oldest first] else motivo
 count Dato [where condicion]
 any Dato [where condicion]
 ```
@@ -369,11 +436,13 @@ any Dato [where condicion]
 | `count Dato ...` | Cuántos hay |
 | `any Dato ...` | Si hay alguno |
 
-- El orden y el tamaño de página se dan una sola vez, en cualquier orden.
-- El orden es el de creación, de más antiguo a más nuevo si no se dice otra cosa.
+- `campo first`, `newest first` u `oldest first`, y el tamaño de página se dan una sola vez cada uno, en cualquier orden.
+- El orden es el de creación, de más antiguo a más nuevo si no se dice otra cosa. Lo da el `id`: entre registros creados a la vez, `created` puede no coincidir.
+- `count` y `any` no tienen orden ni páginas. Dentro de un `where`, lo que va detrás de ellos es de la consulta que se filtra: en `one Post where any Comment, newest first else missing`, ordena `Post`.
+- `campo first` pone delante los registros con ese campo en `true`. Dentro de cada grupo sigue el orden de creación, se escriba antes o después.
 - `N per page`, con N de 1 a 1000, exige el parámetro `page`. Una ruta solo puede responder con una lista paginada; `for` admite listas completas.
 
-**`where`.** Un nombre es un campo del dato consultado o un nombre de la ruta. Si podría ser los dos, el campo se escribe con punto: `.post == post`.
+**`where`.** Un nombre es un campo del dato consultado o un nombre de la ruta. Si podría ser los dos, el campo se escribe con punto: `.post == post`. Hay que hacerlo con cada nombre que se repita, y entonces ese nombre sin punto es el de la ruta. Si solo hace falta el de la ruta, se le da antes otro nombre: `texto = body`.
 
 ```imprint
 get /posts/{post}/comments(page) public -> [Comment]
@@ -394,6 +463,23 @@ get /pending by User -> Int
 
 get /search(text: Text(1..80), page) public -> [Post]
   Post where title has text and not state == "draft", 20 per page
+```
+
+**Un campo primero.** Sirve para lo fijado, lo urgente o lo destacado:
+
+```imprint
+get /people(page) public -> [User]
+  User, admin first, newest first, 20 per page
+```
+
+- Solo puede ser un campo, de tipo `Bool` y sin `?`, del dato consultado. No se siguen referencias.
+- Siempre es un campo, aunque la ruta tenga un nombre igual: no se escribe con punto.
+- `newest first` y `oldest first` son siempre el orden de creación. Un campo llamado `newest` u `oldest` no se puede poner primero.
+
+```imprint
+get /people(page) public -> [User]
+  User, name first, 20 per page
+# error: only a Bool can go first
 ```
 
 **Valores que faltan.** Un campo opcional se puede comparar con otro que no lo es. Con `==` y `!=`, `none` es distinto de cualquier valor. Con `<`, `<=`, `>`, `>=` y `has`, si falta alguno, sea un campo o un valor de la ruta, la comparación da `false`, y su `not` da `true`:
@@ -431,7 +517,7 @@ post /posts/{post}/clean by post.author
   remove Comment where .post == post and .post.author.admin == false
 ```
 
-Si la referencia es opcional y está vacía, no hay nada que comparar: la comparación da `false`, también con `!=` y con `none`, y su `not` da `true`. Con `editor: User?`, `editor.name != "ana"` exige que haya editor; `not editor.name == "ana"`, no.
+Si se sigue una referencia opcional que está vacía, no hay nada que comparar: la comparación da `false`, también con `!=` y con `none`, y su `not` da `true`. La propia referencia sí se compara con `none`: con `editor: User?`, `editor == none` da los que no tienen editor, `editor.name != "ana"` exige que haya editor; `not editor.name == "ana"`, no.
 
 ## 9. Llamadas a servicios
 
@@ -469,7 +555,7 @@ post /posts/{post}/publish by post.author -> Post
 ```
 
 - Solo se ejecuta uno de los dos bloques, y sus efectos ocurren una sola vez.
-- Puede pasar mucho tiempo, así que los registros se vuelven a leer. Los demás valores se guardan como estaban.
+- Puede pasar mucho tiempo, así que los registros se vuelven a leer. Los demás valores se guardan como estaban, también el `page` que usa `N per page`.
 - No se pueden conservar un `Secret`, un `Token`, una lista ni otra respuesta.
 - Nadie espera el resultado: no se permiten `need`, `one` ni `logout`. Se usa `if`.
 - La respuesta solo se usa campo a campo y solo en el primer bloque.
@@ -515,8 +601,25 @@ post /logout by User
 
 El token se envía como `Authorization: Bearer <token>`, dura 30 días y solo vale para el dato con el que se inició la sesión. En la base se guarda su resumen, no el token.
 
+Al cambiar un `Secret` de un registro con `change` se cierran sus sesiones, menos la de quien hace la petición. En una ruta `public` o en lo que sigue a un servicio se cierran todas. Un parámetro opcional que no llega no cambia el secreto ni cierra nada.
+
 Después de 10 intentos fallidos con la misma clave en 15 minutos, `login` responde 429 hasta que pasen, también con el secreto correcto. `Retry-After` dice cuántos segundos faltan. Da igual que la clave exista o no, y acertar pone la cuenta a cero.
 Cada servidor lleva su propia cuenta en memoria. No limita a quien prueba muchas claves distintas: eso corresponde al proxy, que conoce la dirección de cada cliente.
+
+Comprobar o guardar un `Secret` es lento a propósito. Las rutas que lo hacen pasan de pocas en pocas (4 como mucho, según los núcleos) y esperan su turno sin ocupar una conexión a la base, así que las demás rutas siguen respondiendo. Si el turno no llega en 5 segundos, responden 503 con `Retry-After`.
+
+**Permisos olvidados.** `by User` deja entrar a cualquier `User`. `imprint check` avisa si una ruta así responde, cambia o borra un registro de su camino que es de alguien y no comprueba de quién:
+
+```imprint
+get /drafts/{post} by User -> Post
+  post
+```
+
+- Es de alguien si uno de sus campos señala al dato de `me`, directamente o a través de otros (`line.order.buyer`). Una cuenta es de sí misma, pero leer la de otro no se avisa.
+- Cuenta como comprobación `by post.author`, comparar el registro con `me`, preguntar algo de `me` (`need me.admin`) o buscar algo suyo (`need any Member where user == me and ...`). Vale en un `need`, un `if` o un `one`, también a través de un nombre.
+- `!=` y `count` no cuentan en un `need`: `need user != me` no dice quién puede.
+- Es solo un aviso: el programa sigue siendo válido, porque compartirlo puede ser lo que se quiere. Que no avise tampoco asegura que el permiso sea el correcto.
+- No mira los registros que llegan como parámetros ni las listas, como `Comment where .post == post`.
 
 ## 11. Huella
 
@@ -540,6 +643,12 @@ Cada servidor lleva su propia cuenta en memoria. No limita a quien prueba muchas
 - Una ruta que cambia algo es una transacción. Los registros que cambia o borra quedan bloqueados desde que se leen.
 - Si una decisión depende de datos que no están bloqueados, esa ruta y todas las que escriben esos datos se ejecutan aisladas (`SERIALIZABLE`). El compilador lo decide solo.
 - Un choque entre transacciones se reintenta hasta 50 veces. Después se responde 503.
+- Si dos peticiones bloquean los mismos registros en distinto orden, cada una espera a la otra hasta que PostgreSQL lo detecta (un segundo, si no se configura otra cosa) y una empieza de nuevo. Para que no pase, el compilador los bloquea juntos y por `id`, antes de leer el primero, en estos casos:
+  - registros del mismo dato que llegan por la ruta, los parámetros o `me`, o que se nombran en líneas seguidas, aunque haya `need` entre ellas, pero no si hay un cambio;
+  - lo que señalan los campos del registro de un `for`, como `product = line.product`, fuera de un `if` y si el `for` no ha cambiado antes ese campo;
+  - un `for` que pide otro orden, como `newest first`, o que recorre una lista con nombre.
+  Por eso una petición puede esperar por un registro que no llega a usar, si la rechaza un `need` o un `else` que está antes de su línea.
+- Cuando no puede ordenarlos, `imprint check` da un aviso y el programa sigue siendo válido: un registro que depende de otro ya bloqueado del mismo dato, un `for` en otro orden cuyo `where` también cambia algo, o dos rutas, o dos ramas de un `if`, que bloquean dos datos en orden contrario. Bloquear antes nunca adelanta un error ni repite un cambio. Puede avisar de más: no compara las condiciones de dos `if` ni sabe si cada vuelta de un `for` busca el mismo registro. No avisa de los que se bloquean sin nombrarlos: al borrar con `remove ... where` o en cascada, o al guardar una referencia a ellos.
 
 Por eso este límite se cumple aunque lleguen muchas peticiones a la vez:
 
@@ -562,7 +671,7 @@ El cuerpo es `{"error": codigo, "message": texto}`. En los errores de validació
 | 409 | `conflict` | Lo dice un `need`, se repite un `unique` o se borra algo que otro registro necesita |
 | 422 | `invalid` | Un valor no es válido o está fuera de sus límites |
 | 429 | `too_many` | Demasiados intentos fallidos de iniciar sesión |
-| 503 | `busy` | Demasiados cambios a la vez |
+| 503 | `busy` | Demasiados cambios a la vez, o demasiada gente iniciando sesión |
 | 503 | `unavailable` | La base no responde. Solo en `GET /health` |
 | 500 | `internal` | Fallo del servidor; el detalle solo aparece en su registro |
 
@@ -570,13 +679,29 @@ El cuerpo es `{"error": codigo, "message": texto}`. En los errores de validació
 
 | Comando | Efecto |
 |---|---|
-| `imprint check <archivo>` | Busca errores |
+| `imprint check <archivo>` | Busca errores y avisa de bloqueos sin orden y de permisos que quizá faltan |
 | `imprint trace <archivo>` | Muestra la huella de cada ruta |
+| `imprint describe <archivo> --json` | Escribe el programa y su huella en JSON, para otras herramientas |
 | `imprint build <archivo>` | Genera el servidor en `.imprint/`, lo compila optimizado y dice dónde queda |
 | `imprint run <archivo>` | Lo compila sin optimizar, que es más rápido, y lo arranca |
 | `imprint migrate <archivo>` | Muestra cómo cambiaría la base, o la cambia (sección 15) |
 
 Con varios archivos se da el principal, el que usa a los demás: de él toma su nombre el servidor.
+
+El JSON de `describe` tiene:
+
+| Clave | Contenido |
+|---|---|
+| `format` | Versión de este formato, ahora `1`. Sube si cambia de forma incompatible; puede ganar claves sin subir |
+| `data` | Cada dato: sus campos, sus `unique` de varios campos y los nombres de sus condiciones |
+| `services` | Cada servicio: sus acciones, con lo que reciben y responden |
+| `routes` | Cada ruta: método, dirección, quién puede usarla, `ids` de la dirección, parámetros, respuesta y huella |
+
+- Los tipos llegan resueltos y con sus límites: `{"is": "Int", "min": 0, "max": 9}`. Sin límite, no está la clave. Una referencia es `{"is": "Ref", "data": "User"}`.
+- Un valor por defecto con `now` es `{"now": segundos}`, lo que se le suma.
+- `returns` es `null` si no responde nada. En una lista, `perPage` es lo que cabe en cada página, si siempre es lo mismo.
+- En `reads` y `writes`, `"*"` es el registro entero.
+- `answers` tiene la huella de cada continuación de la ruta.
 
 El servidor se configura con variables de entorno:
 
@@ -587,6 +712,8 @@ El servidor se configura con variables de entorno:
 | `PORT` | Puerto | `8080` |
 | `<SERVICIO>_URL` | Dirección del servicio | Las llamadas esperan |
 | `<SERVICIO>_TOKEN` | Credencial para el servicio | No se envía |
+
+La conexión a la base se cifra según el `sslmode` de `DATABASE_URL`. Con `verify-full` se comprueba también que el servidor es el que dice ser; si su certificado no lo firma una autoridad conocida por el sistema, `sslrootcert` dice cuál es. Con `require` se cifra sin comprobarlo. Si no se escribe, se cifra solo si la base lo admite, y al arrancar se avisa cuando la base está en otra máquina.
 
 Al arrancar por primera vez crea las tablas. Si las declaraciones `data` cambian después, se niega a arrancar y no toca nada: hay que migrar.
 
@@ -674,7 +801,8 @@ Una base creada antes de que existieran las migraciones se reconoce al arrancar 
 
 ## 16. Lo que todavía no hay
 
+- Reglas que se cumplan siempre sin escribir `need`, y condiciones que calculen, sigan referencias o reciban valores.
 - Campos que se recalculan solos, y condiciones dentro de `from`.
-- Decimales, ordenar por un cálculo, y cambiar mayúsculas, cortar o reemplazar textos.
+- Decimales, ordenar por un cálculo, por varios campos o por uno que no sea `Bool`, y cambiar mayúsculas, cortar o reemplazar textos.
 - Restar dos tiempos, meses y años.
 - Nombres privados de un archivo, y paquetes de otros.

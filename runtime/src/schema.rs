@@ -557,7 +557,7 @@ async fn remember(c: &mut PgConnection, tables: &[Table]) -> Result<(), Fail> {
 
 /// Before serving: creates what a new database needs, and refuses one that does not match.
 pub(crate) async fn prepare(pool: &PgPool, system: &'static str, tables: &[Table]) -> Result<(), Fail> {
-    let mut tx = pool.begin().await?;
+    let mut tx = pool.begin_with("BEGIN ISOLATION LEVEL READ COMMITTED").await?;
     sqlx::query(LOCK).execute(&mut *tx).await?;
     sqlx::raw_sql(system).execute(&mut *tx).await?;
     match stored(&mut tx, tables).await? {
@@ -620,7 +620,7 @@ async fn run(db: &str, system: &'static str, tables: &[Table], args: &[String]) 
     }
 
     let mut c = PgConnection::connect(db).await?;
-    let begin = if apply { "BEGIN" } else { "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY" };
+    let begin = if apply { "BEGIN ISOLATION LEVEL READ COMMITTED" } else { "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY" };
     let mut tx = c.begin_with(begin).await?;
     if !apply {
         sqlx::raw_sql("SET LOCAL lock_timeout = '10s'").execute(&mut *tx).await?;

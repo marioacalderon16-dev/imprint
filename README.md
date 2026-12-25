@@ -235,6 +235,7 @@ POST /notes  (by User)
 | --- | --- |
 | `imprint check app.imp` | busca errores |
 | `imprint trace app.imp` | muestra la huella de cada ruta |
+| `imprint describe app.imp --json` | escribe el programa y su huella en JSON, para otras herramientas |
 | `imprint run app.imp` | compila y arranca el servidor |
 | `imprint build app.imp` | compila el servidor optimizado, listo para desplegar, y dice dónde está |
 | `imprint migrate app.imp` | muestra cómo cambiaría la base; con `--apply`, la cambia |
