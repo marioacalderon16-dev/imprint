@@ -854,7 +854,8 @@ pub async fn serve(tables: Vec<schema::Table>, services: &[&str], program: Later
     let host = std::env::var("HOST").unwrap_or_else(|_| "127.0.0.1".into());
     let pool = PgPoolOptions::new().max_connections(10).min_connections(1).connect_with(known).await?;
     schema::prepare(&pool, SYSTEM_SCHEMA, &tables).await?;
-    let orphans = sqlx::query("SELECT service, action, count(*) FROM imprint_outbox WHERE done IS NULL AND resume <> ALL($1) GROUP BY 1, 2 ORDER BY 1, 2")
+    // Without `IS NOT NULL`, a program with no keys would count the calls that nothing follows: anything is `<> ALL` of none.
+    let orphans = sqlx::query("SELECT service, action, count(*) FROM imprint_outbox WHERE done IS NULL AND resume IS NOT NULL AND resume <> ALL($1) GROUP BY 1, 2 ORDER BY 1, 2")
         .bind(program.keys)
         .fetch_all(&pool)
         .await?;
